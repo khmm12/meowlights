@@ -50,7 +50,7 @@ impl<'a> Control<'a> {
         let result = if let Some(bytes) = body {
             let mut req = self.http.post(&url).header(
                 "Content-Type",
-                if path == "led/rt/frame" {
+                if matches!(path, "led/rt/frame" | "movies/full") {
                     "application/octet-stream"
                 } else {
                     "application/json"
@@ -58,6 +58,12 @@ impl<'a> Control<'a> {
             );
             if !token.is_empty() {
                 req = req.header("X-Auth-Token", token);
+            }
+            if path == "movies/full" {
+                req = req
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(30)))
+                    .build();
             }
             req.send(bytes)
         } else {
@@ -104,7 +110,10 @@ impl<'a> Control<'a> {
             .store(u64::from_ne_bytes(token), Ordering::Release);
         Ok(())
     }
-    fn get(&mut self, path: &str) -> Result<Value> {
+    pub fn write(&self, path: &str, data: &[u8]) -> Result<Value> {
+        self.request(path, Some(data), &self.header)
+    }
+    pub fn get(&mut self, path: &str) -> Result<Value> {
         match self.request(path, None, &self.header) {
             Err(e) if e.is::<Expired>() => {
                 self.identity()?;
@@ -115,6 +124,9 @@ impl<'a> Control<'a> {
         }
     }
     pub fn identity(&self) -> Result<()> {
+        self.gestalt().map(|_| ())
+    }
+    pub fn gestalt(&self) -> Result<Value> {
         let g = self.request("gestalt", None, "")?;
         let pin = self.target;
         ensure!(
@@ -125,7 +137,7 @@ impl<'a> Control<'a> {
                 && g["led_profile"] == "RGBW",
             "device identity or RGBW profile mismatch"
         );
-        Ok(())
+        Ok(g)
     }
     pub fn mode(&mut self) -> Result<String> {
         Ok(self.get("led/mode")?["mode"]
@@ -166,17 +178,7 @@ impl<'a> Control<'a> {
         self.identity()?;
         self.login()?;
         self.require("playlist")?;
-        ensure!(
-            self.get("fw/version")?["version"] == self.target.fw,
-            "firmware mismatch"
-        );
-        for _ in 0..2 {
-            let live = Layout::parse(&serde_json::to_vec(&self.get("led/layout/full")?)?)?;
-            ensure!(
-                live.volume() == map.volume() && live.physical_points().eq(map.physical_points()),
-                "ordered layout mismatch"
-            );
-        }
+        self.check_map(map)?;
         self.playlist()?;
         let current = self.get("playlist/current")?;
         ensure!(
@@ -188,6 +190,20 @@ impl<'a> Control<'a> {
         );
         self.require("playlist")?;
         Ok(current)
+    }
+    pub fn check_map(&mut self, map: &Layout) -> Result<()> {
+        ensure!(
+            self.get("fw/version")?["version"] == self.target.fw,
+            "firmware mismatch"
+        );
+        for _ in 0..2 {
+            let live = Layout::parse(&serde_json::to_vec(&self.get("led/layout/full")?)?)?;
+            ensure!(
+                live.volume() == map.volume() && live.physical_points().eq(map.physical_points()),
+                "ordered layout mismatch"
+            );
+        }
+        Ok(())
     }
     pub fn release(&mut self, prior: &Value) -> Result<()> {
         self.identity()?;

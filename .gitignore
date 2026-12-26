@@ -9,3 +9,8 @@ __pycache__/
 device.json
 tree.json
 curtain.json
+/collection.json
+/library.json
+/original.json
+/before.json
+manifest.json

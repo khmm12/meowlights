@@ -1,5 +1,6 @@
 mod author;
 mod export;
+mod library;
 mod show;
 mod video;
 use anyhow::{Context, Result, ensure};
@@ -19,7 +20,7 @@ const DEMO: &[u8] = include_bytes!("../../../examples/spruce.json");
 #[command(
     name = "meowlights",
     version,
-    about = "Spatial RGBW effects • offline unless serve --device is explicitly requested"
+    about = "Spatial RGBW effects • offline unless --device is explicitly requested"
 )]
 struct Cli {
     #[arg(
@@ -33,6 +34,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Autonomous movies and playlists (plan first, explicit apply only)
+    Library {
+        #[command(subcommand)]
+        command: library::Command,
+    },
     /// Create an editable Rust or Lua shader from the SDK template
     New {
         #[command(subcommand)]
@@ -161,6 +167,7 @@ fn run(cmd: Action) -> Result<Value> {
         Action::New {
             kind: Kind::Effect { name, lang },
         } => Ok(json!({"ok":true,"source":author::create(&name,lang)?})),
+        Action::Library { command } => command.run(),
         Action::Show(o) => show::offline(o),
         Action::Serve(o) => show::serve(o),
         Action::Build {

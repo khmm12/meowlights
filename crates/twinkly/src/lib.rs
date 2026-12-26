@@ -1,5 +1,7 @@
-//! Opt-in Twinkly Gen II RGBW streaming. No discovery, uploads or power control.
+//! Opt-in Twinkly Gen II RGBW streaming and append-only storage.
 mod control;
+mod lease;
+pub mod library;
 use anyhow::{Result, ensure};
 use control::Control;
 use meowlights_core::Layout;
@@ -74,6 +76,8 @@ pub fn stream<T>(
     pump: impl FnOnce(&Sender<'_>) -> Result<T>,
 ) -> Result<T> {
     let pin = Target::parse(config, map.leds())?;
+    let mut lease = lease::Lease::acquire(&pin)?;
+    lease.clear()?;
     ensure!(first.len() == pin.count * 4, "wrong initial frame size");
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect((pin.ip, pin.udp_port.unwrap_or(7777)))?;
