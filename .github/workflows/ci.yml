@@ -64,3 +64,4 @@ jobs:
           python3 tests/smoke.py target/release/meowlights
           python3 tests/show.py target/release/meowlights
           python3 tests/player.py target/release/meowlights
+          python3 tests/library.py target/release/meowlights

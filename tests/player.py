@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import socket
 import subprocess as sp
 import sys
@@ -237,5 +238,6 @@ def exercise(case, folder):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
     for case in ("wrong", "off", "remap", "nack", "override", "reload"):
         exercise(case, Path(tmp))
