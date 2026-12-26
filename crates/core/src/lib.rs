@@ -4,6 +4,7 @@ mod guest;
 mod lua;
 use anyhow::{Result, ensure};
 pub use geometry::Layout;
+pub use guest::arrival;
 
 impl Layout {
     pub fn leds(&self) -> usize {
@@ -31,6 +32,22 @@ pub struct Renderer<'a> {
     frame: Vec<u8>,
 }
 impl<'a> Renderer<'a> {
+    pub fn from_asset(
+        map: &'a Layout,
+        path: &std::path::Path,
+        code: &[u8],
+    ) -> Result<(Self, &'static str)> {
+        if code.starts_with(b"\0asm") {
+            Ok((Self::new(map, code)?, "wasm"))
+        } else if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
+        {
+            Ok((Self::lua(map, code)?, "lua54"))
+        } else {
+            anyhow::bail!("expected .lua or WASM effect")
+        }
+    }
     pub fn new(map: &'a Layout, wasm: &[u8]) -> Result<Self> {
         let guest = Backend::Wasm(Box::new(guest::Effect::open(wasm, map.sites())?));
         Ok(Self {

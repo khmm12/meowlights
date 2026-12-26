@@ -9,38 +9,70 @@ pub struct Effect {
     draw: TypedFunc<(i64, i32), i32>,
     bytes: usize,
 }
+fn prepare(
+    code: &[u8],
+    sites: &[[f32; 4]],
+) -> Result<(Store<StoreLimits>, Memory, wasmi::Instance)> {
+    ensure!(code.len() <= 8 << 20, "module too large");
+    let mut cfg = Config::default();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg);
+    let module = Module::new(&engine, code)?;
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new()
+            .memory_size(8 << 20)
+            .memories(1)
+            .table_elements(65536)
+            .tables(1)
+            .build(),
+    );
+    store.limiter(|s| s);
+    store.set_fuel(20_000_000)?;
+    let guest = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
+    let mem = guest
+        .get_memory(&store, "memory")
+        .context("no guest memory")?;
+    let init = guest.get_typed_func::<i32, i32>(&store, "ml_prepare_v1")?;
+
+    let ptr = init.call(&mut store, sites.len() as i32)?;
+    ensure!(ptr > 0 && ptr % 4 == 0, "bad sites pointer");
+    let data: Vec<_> = sites
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    mem.write(&mut store, ptr as usize, &data)?;
+    Ok((store, mem, guest))
+}
+/// Evaluate an ABI v1 transition once, expanding unique samples to wire order.
+pub fn arrival(layout: &crate::Layout, code: &[u8]) -> Result<Vec<f32>> {
+    let (mut store, mem, guest) = prepare(code, layout.sites())?;
+    let mask = guest.get_typed_func::<(), i32>(&store, "ml_transition_v1")?;
+    store.set_fuel(20_000_000)?;
+    let ptr = mask.call(&mut store, ())?;
+    ensure!(ptr > 0 && ptr % 4 == 0, "bad arrival pointer");
+    let start = ptr as usize;
+    let field = mem
+        .data(&store)
+        .get(start..start + layout.sites().len() * 4)
+        .context("arrival outside guest memory")?;
+    let field: Vec<_> = field
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    ensure!(
+        field.iter().all(|v| (0.0..=1.0).contains(v)),
+        "arrival outside [0,1]"
+    );
+    Ok(layout.wire.iter().map(|&i| field[i]).collect())
+}
 impl Effect {
     pub fn open(code: &[u8], sites: &[[f32; 4]]) -> Result<Self> {
-        ensure!(code.len() <= 8 << 20, "module too large");
-        let mut cfg = Config::default();
-        cfg.consume_fuel(true);
-        let engine = Engine::new(&cfg);
-        let module = Module::new(&engine, code)?;
-        let mut store = Store::new(
-            &engine,
-            StoreLimitsBuilder::new()
-                .memory_size(8 << 20)
-                .memories(1)
-                .table_elements(65536)
-                .tables(1)
-                .build(),
-        );
-        store.limiter(|s| s);
-        store.set_fuel(20_000_000)?;
-        let guest = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
-        let mem = guest
-            .get_memory(&store, "memory")
-            .context("no guest memory")?;
-        let init = guest.get_typed_func::<i32, i32>(&store, "ml_prepare_v1")?;
+        let (store, mem, guest) = prepare(code, sites)?;
         let draw = guest.get_typed_func::<(i64, i32), i32>(&store, "ml_frame_v1")?;
-        let ptr = init.call(&mut store, sites.len() as i32)?;
-        ensure!(ptr > 0 && ptr % 4 == 0, "bad sites pointer");
-        let data: Vec<_> = sites
-            .iter()
-            .flatten()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        mem.write(&mut store, ptr as usize, &data)?;
         Ok(Self {
             store,
             mem,

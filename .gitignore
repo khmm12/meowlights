@@ -6,3 +6,6 @@
 *.wrgb
 *.xled
 __pycache__/
+device.json
+tree.json
+curtain.json

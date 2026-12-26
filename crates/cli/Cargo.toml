@@ -15,7 +15,10 @@ anyhow.workspace = true
 meowlights-core = {path = "../core"}
 serde_json.workspace = true
 clap = {version = "4", features = ["derive"]}
-sha2 = "0.10"
+sha2.workspace = true
+meowlights-player = {path = "../player"}
+meowlights-twinkly = {path = "../twinkly"}
+ctrlc = {version = "3", features = ["termination"]}
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]

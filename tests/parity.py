@@ -74,3 +74,32 @@ for path in args.maps:
                 len(wire),
                 "bytes, Go and reverse OK",
             )
+    # Compare complete cycles including every spatial mask and loop wrap.
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        plan = folder / "mixed.json"
+        scenes = []
+        for name, mask in [("solstice", "split"), ("ribbons", "helix"), ("tide", "cascade")]:
+            scenes.append(
+                {
+                    "file": f"effects/{name}.wasm",
+                    "seed": 42,
+                    "seconds": 4,
+                    "transition": {"file": f"transitions/{mask}.wasm", "feather": 0.25},
+                }
+            )
+        for kind in ["effects", "transitions"]:
+            (folder / kind).mkdir()
+            for asset in Path(kind).glob("*.wasm"):
+                (folder / asset).write_bytes(asset.read_bytes())
+        plan.write_text(json.dumps({"fade_ms": 1450, "scenes": scenes}))
+        dest = folder / "frames"
+        sp.check_output([cli, "show", plan, "--map", path, "--export", dest])
+        actual = (dest / "movie.wrgb").read_bytes()
+        reference = sp.check_output([go, "-map", path, "-show", plan, "-fps", "30"])
+        assert reference == actual, (
+            len(reference),
+            len(actual),
+            sum(a != b for a, b in zip(reference, actual, strict=True)),
+        )
+        print(path.name, "spatial", len(actual) // (4 * n), "frames, Go OK")

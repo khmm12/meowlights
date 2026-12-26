@@ -1,0 +1,11 @@
+{
+  "fade_ms": 1800,
+  "scenes": [
+    {"file": "../effects/fireflies.lua", "seconds": 6, "seed": 42,
+     "transition": {"file": "../transitions/split.wasm", "feather": 0.35}},
+    {"file": "../effects/solstice.wasm", "seconds": 6, "seed": 42,
+     "transition": {"file": "../transitions/helix.wasm", "feather": 0.23}},
+    {"file": "../effects/tide.wasm", "seconds": 6, "seed": 42,
+     "transition": {"file": "../transitions/cascade.wasm", "feather": 0.25}}
+  ]
+}

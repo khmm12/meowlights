@@ -1,5 +1,6 @@
 mod author;
 mod export;
+mod show;
 mod video;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -18,7 +19,7 @@ const DEMO: &[u8] = include_bytes!("../../../examples/spruce.json");
 #[command(
     name = "meowlights",
     version,
-    about = "Spatial RGBW effects • offline, no device access"
+    about = "Spatial RGBW effects • offline unless serve --device is explicitly requested"
 )]
 struct Cli {
     #[arg(
@@ -40,9 +41,16 @@ enum Action {
     /// Build a reviewed local .rs file to ABI v1 WASM (rustc required)
     Build {
         source: PathBuf,
+        /// Validate a spatial transition instead of an effect
+        #[arg(long)]
+        transition: bool,
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Compile one full playlist cycle offline; optionally save MP4 and/or wire frames
+    Show(show::Offline),
+    /// Clocked playlist with hot reload. No network without --device
+    Serve(show::Serve),
     /// Inspect a saved Twinkly layout (default: simulated spruce)
     Inspect {
         #[arg(long)]
@@ -153,9 +161,17 @@ fn run(cmd: Action) -> Result<Value> {
         Action::New {
             kind: Kind::Effect { name, lang },
         } => Ok(json!({"ok":true,"source":author::create(&name,lang)?})),
-        Action::Build { source, out } => {
-            let code = author::build(&source, &out)?;
-            Ok(json!({"ok":true,"abi":1,"output":out,"wasm_sha256":digest(&code)}))
+        Action::Show(o) => show::offline(o),
+        Action::Serve(o) => show::serve(o),
+        Action::Build {
+            source,
+            out,
+            transition,
+        } => {
+            let code = author::build(&source, &out, transition)?;
+            Ok(
+                json!({"ok":true,"abi":1,"transition":transition,"output":out,"wasm_sha256":digest(&code)}),
+            )
         }
         Action::Inspect { map } => Ok(layout(map.as_deref())?.1),
         Action::Preview(opts) => render(opts, true, None),
@@ -187,17 +203,7 @@ fn render(o: Options, video: bool, budget: Option<u32>) -> Result<Value> {
         "offline limit: 64 MiB or 4096 LEDs"
     );
     let code = bounded(&o.effect)?;
-    let (mut shader, engine) = if code.starts_with(b"\0asm") {
-        (Renderer::new(&layout, &code)?, "wasm")
-    } else if o
-        .effect
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
-    {
-        (Renderer::lua(&layout, &code)?, "lua54")
-    } else {
-        anyhow::bail!("expected .lua or WASM effect")
-    };
+    let (mut shader, engine) = Renderer::from_asset(&layout, &o.effect, &code)?;
     if engine == "wasm" {
         info["wasm_sha256"] = json!(digest(&code));
     }

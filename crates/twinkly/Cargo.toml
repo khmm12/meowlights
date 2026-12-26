@@ -1,0 +1,15 @@
+[package]
+name = "meowlights-twinkly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+meowlights-core = {path = "../core"}
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+getrandom = "0.4"
+ureq = {version = "3", default-features = false}

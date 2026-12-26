@@ -10,5 +10,5 @@ repository.workspace = true
 anyhow.workspace = true
 mlua = { version = "0.12.3", features = ["lua54", "vendored", "send"] }
 serde_json.workspace = true
-serde = {version = "1", features = ["derive"]}
+serde.workspace = true
 wasmi = {version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"]}

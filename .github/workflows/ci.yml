@@ -24,7 +24,7 @@ jobs:
       - name: Format and lint
         run: |
           cargo fmt --all --check
-          rustfmt --edition 2024 --check effects/*.rs crates/cli/templates/*.rs
+          rustfmt --edition 2024 --check effects/*.rs transitions/*.rs crates/cli/templates/*.rs
           cargo clippy --locked --workspace --all-targets -- -D warnings
           ruff format --check tests
           ruff check tests
@@ -58,4 +58,9 @@ jobs:
           for name in solstice tide ribbons; do
             target/release/meowlights build "effects/$name.rs" -o "effects/$name.wasm"
           done
+          for name in helix split cascade; do
+            target/release/meowlights build --transition "transitions/$name.rs" -o "transitions/$name.wasm"
+          done
           python3 tests/smoke.py target/release/meowlights
+          python3 tests/show.py target/release/meowlights
+          python3 tests/player.py target/release/meowlights

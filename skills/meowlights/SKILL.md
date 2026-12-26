@@ -1,12 +1,12 @@
 ---
 name: meowlights
 description: Use for MeowLights effects. Build, preview and export.
-version: 0.1.1
+version: 0.2.0
 ---
 # MeowLights • offline effect author
 
 ## When to Use
-Turn a natural language lighting idea into an actual spatial effect. The agent authors the effect. The CLI has no language model or device access. Start at the unpacked kit root. Use a fresh folder per iteration and an absolute executable path. In the source tree build `cargo build --release --locked` and use `target/release/meowlights`. In the binary kit use `./meowlights`. No cloud or controller setup. Do not write to devices, publish a private map or modify a running service.
+Turn a natural language lighting idea into an actual spatial effect. The agent authors the effect. The CLI has no language model. Never pass `--device`: it enables live control. Start at the unpacked kit root. Use a fresh folder per iteration and an absolute executable path. In the source tree build `cargo build --release --locked` and use `target/release/meowlights`. In the binary kit use `./meowlights`. No cloud or controller setup. Do not write to devices, publish a private map or modify a running service.
 
 ## Design
 Identify a dominant movement, a palette and the loop time. Start mid-motion. Choose broad spatial gestures on sparse trees. On curtains preserve negative space; avoid whole-installation flashes. Use only a user-provided layout `--map PATH`. Otherwise omit the flag and label the result as a simulated spruce. `inspect --map PATH` only reads a file. Real mapping is normalized, not physical scale.
@@ -21,4 +21,7 @@ Use normalized coordinates: `x,z` in [-1,1], `y` from 0 to 1 upwards, `z=0` on p
 ## Check and deliver
 1. `./meowlights --json preview aurora.lua --seconds 10 --seed 42 -o aurora.mp4` with `--map PATH` where available. Substitute `aurora.wasm` for Rust here and below. FFmpeg must support libx264. Match the loop duration. Inspect frames visually and check JSON for `ok: true`, motion, `endpoint_matches: true` and `check_loop: false`. Investigate warnings or errors before delivery. Use fresh destinations for each run.
 2. If requested, `./meowlights --json export aurora.lua --seconds 10 --seed 42 -o recording` with identical map, seed and fps. Verify `wire_sha256` matches preview. `--max-frames` is only a user-supplied frame budget after overhead, never a remote capacity check. Regenerate after remapping. Never substitute a movie for a portable effect.
-3. Return the actual MP4 and a short description including duration. Note the screen's approximate colors and distinguish synthetic from saved maps. For variants keep seed and camera fixed. Retain the exact source, module if applicable, and reports for revisions. Only share the WASM or source by default, not private layout data. No deploy step in this kit.
+3. Return the actual MP4 and a short description including duration. Note the screen's approximate colors and distinguish synthetic from saved maps. For variants keep seed and camera fixed. Retain the exact source, module if applicable, and reports for revisions. Only share the WASM or source by default, not private layout data. Do not deploy as part of this workflow.
+
+## Offline show
+For a sequence, use `examples/show.json` as a starting point. Use score-relative paths, a positive fade no longer than the shortest scene, and a transition on the incoming scene (first for wrap). Build each mask with `./meowlights build --transition transitions/helix.rs -o transitions/helix.wasm` or reuse the supplied modules. Omit the mask for a uniform smooth fade. Compile the exact full cycle with `./meowlights --json show SCORE --preview NEW.mp4 --export NEW_DIR` and the selected map. Check hashes, transitions and wrap. Use `serve SCORE --duration 10` without a device only for offline scheduling tests. The cycle is pre-rendered; edit scripts or replace WASM assets, not the live frame buffer. Never test a physical controller from this skill.

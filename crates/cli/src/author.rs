@@ -51,7 +51,7 @@ fn compile(src: &Path, output: &Path, name: &str, sdk: Option<&Path>) -> Result<
     );
     Ok(())
 }
-pub fn build(source: &Path, out: &Path) -> Result<Vec<u8>> {
+pub fn build(source: &Path, out: &Path, transition: bool) -> Result<Vec<u8>> {
     ensure!(
         source.extension().is_some_and(|s| s == "rs") && source.is_file(),
         "expected a Rust effect .rs"
@@ -70,7 +70,12 @@ pub fn build(source: &Path, out: &Path) -> Result<Vec<u8>> {
     compile(&sdk, &lib, "meowlights", None)?;
     compile(&source.canonicalize()?, &wasm, "effect", Some(&lib))?;
     let code = super::bounded(&wasm)?;
-    Renderer::new(&Layout::parse(super::DEMO)?, &code)?.sample(0, 42)?;
+    let map = Layout::parse(super::DEMO)?;
+    if transition {
+        meowlights_core::arrival(&map, &code)?;
+    } else {
+        Renderer::new(&map, &code)?.sample(0, 42)?;
+    }
     super::save(out, &code)?;
     Ok(code)
 }

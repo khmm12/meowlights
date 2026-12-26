@@ -69,3 +69,27 @@ macro_rules! export {
         }
     };
 }
+
+/// Bake a scalar arrival field once on map load. No clock or wire addresses.
+#[macro_export]
+macro_rules! transition {
+    ($arrival:path) => {
+        #[cfg(target_arch="wasm32")]
+        std::thread_local! {
+            static SITES:std::cell::RefCell<Vec<$crate::Point>>=const{std::cell::RefCell::new(Vec::new())};
+            static FIELD:std::cell::RefCell<Vec<f32>>=const{std::cell::RefCell::new(Vec::new())};
+        }
+        #[cfg(target_arch="wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ml_prepare_v1(count:u32)->*mut $crate::Point {
+            SITES.with_borrow_mut(|p|{p.resize(count as usize,$crate::Point::default());p.as_mut_ptr()})
+        }
+        #[cfg(target_arch="wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ml_transition_v1()->*const f32 {
+            SITES.with_borrow(|p|FIELD.with_borrow_mut(|f|{
+                f.clear(); f.extend(p.iter().copied().map($arrival));f.as_ptr()
+            }))
+        }
+    };
+}
