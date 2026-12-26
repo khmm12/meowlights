@@ -14,7 +14,7 @@ Give that brief to your coding agent, or write the effect yourself. MeowLights t
 
 ## Install and try it
 
-Download the [native kit](https://github.com/khmm12/meowlights/releases/latest) for Linux, macOS or Windows. Unpack it, open a terminal in the folder and run:
+Download the [native kit](https://github.com/khmm12/meowlights/releases/latest) for Linux (x86_64 or ARM64), macOS (Apple Silicon or Intel) or Windows (x86_64). Unpack it, open a terminal in the folder and run:
 
 ```sh
 ./meowlights inspect

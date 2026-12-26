@@ -14,7 +14,7 @@
 
 ## Установить и попробовать
 
-Скачай [сборку](https://github.com/khmm12/meowlights/releases/latest) для Linux, macOS или Windows. Распакуй архив, открой терминал в этой папке и выполни:
+Скачай [сборку](https://github.com/khmm12/meowlights/releases/latest) для Linux (x86_64 или ARM64), macOS (Apple Silicon или Intel) или Windows (x86_64). Распакуй архив, открой терминал в этой папке и выполни:
 
 ```sh
 ./meowlights inspect

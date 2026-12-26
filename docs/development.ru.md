@@ -14,7 +14,7 @@ cargo build --release --locked
 
 ## Разработка и ограничения
 
-`crates/core` нормализует координаты и запускает оба движка. `crates/studio` рендерит проекты, метрики и превью для `crates/cli` и `crates/mcp`. CLI также экспортирует файлы. [CI](../.github/workflows/ci.yml) запускает тесты на Linux, macOS и Windows, а на Linux дополнительно проверяет создание MP4. Сначала собери примеры эффектов и переходов [по инструкции](playback.ru.md). Далее понадобятся Python 3.10+ и FFmpeg:
+`crates/core` нормализует координаты и запускает оба движка. `crates/studio` рендерит проекты, метрики и превью для `crates/cli` и `crates/mcp`. CLI также экспортирует файлы. [CI](../.github/workflows/ci.yml) запускает тесты на Linux, включая создание MP4. Сначала собери примеры эффектов и переходов [по инструкции](playback.ru.md). Далее понадобятся Python 3.10+ и FFmpeg:
 
 ```sh
 cargo fmt --all --check
@@ -33,4 +33,19 @@ uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/m
 
 ## Релиз
 
-На проверенный коммит поставь тег `vX.Y.Z` с версией workspace и отправь его в GitHub. CI соберёт архивы, запустит примеры после распаковки и проверит Linux-образ перед публикацией сборок, SHA256SUMS и тегов GHCR. Для локальной упаковки: `rustup target add wasm32-unknown-unknown`, `cargo build --locked --release`, `python3 scripts/package.py`. На Linux x86_64 после сборки бинарника выполни `docker build -t meowlights .`.
+Для локального архива установи `wasm32-unknown-unknown`, запусти `cargo build --locked --release` и `python3 scripts/package.py`. Для всех пяти сборок на Linux x86_64 повтори [настройку CI](../.github/workflows/ci.yml): Cargo Zigbuild и Zig для macOS и Linux ARM64, линкер LLVM из Rust для финальной сборки Mach-O, MinGW-w64 для Windows, QEMU user и системные библиотеки ARM64 для проверки сборки под Raspberry Pi. Нужны чистая рабочая копия и стандартный каталог сборки Cargo.
+
+```sh
+rustup target add wasm32-unknown-unknown aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
+cargo build --locked --release
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28
+bash scripts/darwin.sh aarch64-apple-darwin
+bash scripts/darwin.sh x86_64-apple-darwin
+cargo build --locked --release --target x86_64-pc-windows-gnu
+python3 tests/package.py
+python3 scripts/package.py --all-targets
+```
+
+Примеры WASM собираются на хосте один раз. Упаковщик проверяет формат и архитектуру каждого бинарника, затем запускает обе Linux-сборки из распакованных архивов. ARM64 рассчитан на 64-битный Linux с glibc 2.28+, не на 32-битную Raspberry Pi OS. Серверный Docker-образ пока только для Linux x86_64 (`docker build -t meowlights .`).
+
+На коммит с зелёным CI поставь и отправь тег `vX.Y.Z` с версией workspace. Для публикации нужны все пять бинарников, тесты на Linux, проверка образа и линтеры. В релизе есть SHA256SUMS. [Нативные проверки](../.github/workflows/native.yml) идут отдельно после успешного CI на main и тегах версий: Windows и macOS запускают подходящий архив и тесты workspace. Они не блокируют публикацию. Успешная кросс-компиляция не гарантирует запуск на целевой ОС. Сборки для Mac без нотарификации Apple.

@@ -14,7 +14,7 @@ In the binary kit, use `./meowlights` instead of `./target/release/meowlights` a
 
 ## Development and limits
 
-`crates/core` normalizes coordinates and runs both backends. `crates/studio` renders projects, metrics and previews for both `crates/cli` and `crates/mcp`. CLI also exports files. The [CI workflow](../.github/workflows/ci.yml) tests Linux, macOS and Windows; Linux also runs the MP4 smoke test. Build [the sample modules and transitions](playback.md) first. Then run with Python 3.10+ and FFmpeg:
+`crates/core` normalizes coordinates and runs both backends. `crates/studio` renders projects, metrics and previews for both `crates/cli` and `crates/mcp`. CLI also exports files. The [CI workflow](../.github/workflows/ci.yml) runs on Linux, including the MP4 smoke test. Build [the sample modules and transitions](playback.md) first. Then run with Python 3.10+ and FFmpeg:
 
 ```sh
 cargo fmt --all --check
@@ -33,4 +33,19 @@ Single-effect commands: Defaults: 10 s, 30 fps, seed 42. `--seconds` and `--fps`
 
 ## Release
 
-From a tested commit, push a `vX.Y.Z` tag matching the workspace version. CI builds each native kit, runs the extracted examples and tests the Linux image before publishing archives, SHA256SUMS and GHCR tags. To package locally run `rustup target add wasm32-unknown-unknown`, `cargo build --locked --release`, `python3 scripts/package.py`. Build the runtime image with `docker build -t meowlights .` after a Linux x86_64 release build.
+For a local kit, install `wasm32-unknown-unknown`, run `cargo build --locked --release` and `python3 scripts/package.py`. To build the full matrix on Linux x86_64 follow the pinned [CI setup](../.github/workflows/ci.yml): Cargo Zigbuild and Zig for macOS and Linux ARM64, Rust’s bundled LLVM linker for the final Mach-O step, MinGW-w64 for Windows, QEMU user mode with an ARM64 glibc sysroot for running the Pi kit. Use a clean checkout and the default Cargo output directory.
+
+```sh
+rustup target add wasm32-unknown-unknown aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
+cargo build --locked --release
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28
+bash scripts/darwin.sh aarch64-apple-darwin
+bash scripts/darwin.sh x86_64-apple-darwin
+cargo build --locked --release --target x86_64-pc-windows-gnu
+python3 tests/package.py
+python3 scripts/package.py --all-targets
+```
+
+The host compiles the WASM examples once. Packaging checks executable format and architecture for every archive, and runs both Linux kits after unpacking. The ARM64 build targets 64-bit Linux with glibc 2.28+, not 32-bit Raspberry Pi OS. The Docker server image remains Linux x86_64 (`docker build -t meowlights .`).
+
+Push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Publication requires all five binaries, tests on Linux, image smoke checks and lint. The release includes SHA256SUMS. [Native checks](../.github/workflows/native.yml) run separately after successful main and version-tag CI: Windows and macOS runners exercise the actual matching kit and run workspace tests. These checks do not gate publication. A successful cross-build does not certify native execution. Mac builds are not notarized.
