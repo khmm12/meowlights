@@ -3,7 +3,7 @@ use super::{
     player::{Deck, Player},
     provider,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Router,
     body::to_bytes,
@@ -14,12 +14,11 @@ use axum::{
 };
 use axum_server::{Handle, from_tcp_rustls, tls_rustls::RustlsConfig};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
-use meowlights_core::Layout;
-use meowlights_studio::{DEMO, Project, Target, Workspace, bounded};
+use meowlights_studio::{Project, Workspace, bounded};
+use meowlights_twinkly::Controller;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     net::{SocketAddr, TcpListener},
     path::PathBuf,
     sync::{
@@ -31,6 +30,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod metrics;
+mod rig;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +38,7 @@ pub struct Settings {
     pub metrics_dir: Option<PathBuf>,
     pub metrics_peer: Option<std::net::Ipv4Addr>,
     pub state: PathBuf,
+    pub rig: Option<PathBuf>,
     pub map: Option<PathBuf>,
     pub device: Option<PathBuf>,
     pub allow: Vec<PathBuf>,
@@ -46,93 +47,31 @@ pub struct Settings {
     pub fps: u32,
 }
 struct Service {
+    shutdown: Arc<AtomicBool>,
     metrics_dir: Option<PathBuf>,
     metrics_peer: Option<std::net::Ipv4Addr>,
     fps: u32,
     state: PathBuf,
-    geometry: Vec<u8>,
-    deck: Arc<Deck>,
-    player: Mutex<Player>,
+    outputs: Vec<Output>,
     limit: Arc<Semaphore>,
     stop_slots: Arc<Semaphore>,
     status_slots: Arc<Semaphore>,
 }
-impl Service {
-    fn open(settings: Settings) -> Result<Self> {
-        let Settings {
-            metrics_dir,
-            metrics_peer,
-            state,
-            map,
-            device,
-            allow,
-            allow_show,
-            follow_playlist,
-            fps,
-        } = settings;
-        ensure!(
-            !follow_playlist || (device.is_some() && allow.is_empty() && allow_show.len() == 1),
-            "--follow-playlist requires a device, exactly one --allow-show and no --allow"
-        );
-        let count = allow.len() + allow_show.len();
-        ensure!(count <= 32, "approved show limit: 32 cycles / 128 MiB");
-        let bytes = match map {
-            Some(p) => bounded(&p)?,
-            None => DEMO.to_vec(),
-        };
-        let geometry = Layout::geometry_only(&bytes)?;
-        let simulated = bytes == DEMO;
-        ensure!(
-            device.is_none() || (!simulated && count > 0),
-            "device requires a saved map and at least one approved show"
-        );
-        let target = Target::from_capture(&geometry, simulated)?;
-        let library = Workspace::open(&state.join("library"), target)?;
-        let mut approved = BTreeMap::new();
-        let mut budget = 128 << 20;
-        // File paths come exclusively from the local command line. In particular,
-        // never retry a malformed portable project as a filesystem score.
-        let projects = allow
-            .iter()
-            .map(|file| Project::parse(&bounded(file)?)?.render(&library.target, fps, None));
-        let shows = allow_show
-            .iter()
-            .map(|file| library.target.local_show(file, fps));
-        for render in projects.chain(shows) {
-            let render = render?;
-            ensure!(
-                render.data.len() <= budget,
-                "approved show limit: 32 cycles / 128 MiB"
-            );
-            budget -= render.data.len();
-            // Approval is not publication. Only an explicit push stores source.
-            let revision = render.info["revision"]
-                .as_str()
-                .context("missing revision")?;
-            approved.insert(revision.to_owned(), render);
-        }
-        let device = device.as_deref().map(bounded).transpose()?;
-        let deck = Arc::new(Deck {
-            library,
-            approved,
-            device,
-            instance: auth::random()?,
-        });
-        Ok(Self {
-            metrics_dir,
-            metrics_peer,
-            fps,
-            state,
-            geometry,
-            deck,
-            player: Mutex::new(Player::default()),
-            limit: Arc::new(Semaphore::new(4)),
-            stop_slots: Arc::new(Semaphore::new(2)),
-            status_slots: Arc::new(Semaphore::new(2)),
-        })
-    }
+struct Output {
+    id: Option<String>,
+    sync: Option<String>,
+    geometry: Vec<u8>,
+    deck: Arc<Deck>,
+    player: Mutex<Player>,
+    follow_playlist: bool,
+}
+impl Output {
     fn status(&self, role: auth::Role) -> Value {
         let mut status = self.player.lock().unwrap().status();
+        if let Some(id) = &self.id {
+            status["id"] = json!(id);
+            status["sync"] = json!(self.sync);
+        }
         status["role"] = json!(role);
         status["instance"] = json!(self.deck.instance);
         status["live"] = json!(self.deck.device.is_some());
@@ -146,6 +85,88 @@ impl Service {
         );
         status
     }
+}
+impl Service {
+    fn open(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Self> {
+        let outputs = rig::load(&settings)?;
+        Ok(Self {
+            shutdown,
+            outputs,
+            metrics_dir: settings.metrics_dir,
+            metrics_peer: settings.metrics_peer,
+            fps: settings.fps,
+            state: settings.state,
+            limit: Arc::new(Semaphore::new(4)),
+            stop_slots: Arc::new(Semaphore::new(2)),
+            status_slots: Arc::new(Semaphore::new(2)),
+        })
+    }
+    // All workspaces point at the same immutable revision store. Listing,
+    // pulling and pushing canonical projects do not consult any geometry.
+    fn library(&self) -> &Workspace {
+        &self.outputs[0].deck.library
+    }
+    fn output(&self, id: Option<&str>) -> Result<&Output, Code> {
+        self.outputs
+            .iter()
+            .find(|o| o.id.as_deref() == id)
+            .ok_or(Code::NOT_FOUND)
+    }
+    fn status(&self, role: auth::Role) -> Value {
+        if let [only] = self.outputs.as_slice()
+            && only.id.is_none()
+        {
+            return only.status(role);
+        }
+        let targets: Vec<_> = self.outputs.iter().map(|o| o.status(role)).collect();
+        json!({"ok":true,"role":role,"targets":targets})
+    }
+    fn follow(&self) -> Result<()> {
+        // Pre-acquire all local leases before the first worker may log in.
+        let mut owners = Vec::new();
+        for output in self.outputs.iter().filter(|o| o.follow_playlist) {
+            let deck = &output.deck;
+            let revision = deck.approved.keys().next().context("missing local show")?;
+            let pin = deck.device.as_deref().context("missing device")?;
+            owners.push((
+                output,
+                revision,
+                Controller::acquire(pin, &deck.library.target.map)?,
+            ));
+        }
+        for (output, revision, owner) in owners {
+            output
+                .player
+                .lock()
+                .unwrap()
+                .follow(output.deck.clone(), revision.clone(), owner)?;
+        }
+        Ok(())
+    }
+    fn monitor(&self, closing: bool) {
+        if closing {
+            self.shutdown.store(true, Ordering::Release);
+        }
+        // A slow synchronous stop must not delay revocation on another output.
+        for output in &self.outputs {
+            match output.player.try_lock() {
+                Ok(mut player) => player.monitor(&self.state, closing),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    err.into_inner().monitor(&self.state, true)
+                }
+            }
+        }
+    }
+    fn close(&self) -> Result<()> {
+        self.monitor(true);
+        let mut result = Ok(());
+        for output in &self.outputs {
+            // Join every owner, including after a failed release on a sibling.
+            result = result.and(output.player.lock().unwrap().close());
+        }
+        result
+    }
     fn authorize(&self, action: &str, auth: &str) -> Result<(String, auth::Role), Code> {
         let (id, role) = auth::authorize(&self.state, auth).map_err(|_| Code::UNAUTHORIZED)?;
         match action {
@@ -154,18 +175,28 @@ impl Service {
             _ => Ok((id, role)),
         }
     }
-    fn dispatch(&self, action: &str, auth: &str, body: &[u8]) -> Result<Vec<u8>, Code> {
+    fn dispatch(
+        &self,
+        target: Option<&str>,
+        action: &str,
+        auth: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Code> {
         let denied = |_| Code::UNAUTHORIZED;
         let invalid = |_| Code::BAD_REQUEST;
         let conflict = |_| Code::CONFLICT;
+        if target.is_some() && !matches!(action, "status" | "geometry" | "play" | "stop") {
+            return Err(Code::NOT_FOUND);
+        }
         if action == "pair" {
             return encode(auth::redeem(&self.state, auth).map_err(denied)?);
         }
         let (grant, role) = self.authorize(action, auth)?;
-        let library = &self.deck.library;
+        let library = self.library();
         let reply = match action {
-            "status" => self.status(role),
-            "geometry" => return Ok(self.geometry.clone()),
+            "status" if target.is_none() => self.status(role),
+            "status" => self.output(target)?.status(role),
+            "geometry" => return Ok(self.output(target)?.geometry.clone()),
             "list" => json!({"ok":true,"revisions":library.revisions().map_err(invalid)?}),
             "pull" => {
                 let Pull { revision } = parse(body)?;
@@ -181,15 +212,22 @@ impl Service {
             }
             "play" => {
                 let Play { revision, instance } = parse(body)?;
-                self.player
-                    .lock()
-                    .unwrap()
-                    .start(self.deck.clone(), revision, &instance, grant)
+                let output = self.output(target)?;
+                let mut player = output.player.lock().unwrap();
+                // This request may have waited behind stop while the closing
+                // monitor skipped this mutex. Never admit a new session then.
+                if self.shutdown.load(Ordering::Acquire) {
+                    return Err(Code::CONFLICT);
+                }
+                player
+                    .start(output.deck.clone(), revision, &instance, grant)
                     .map_err(conflict)?
             }
             "stop" => {
                 let Stop { session } = parse(body)?;
-                self.player
+                let output = self.output(target)?;
+                output
+                    .player
                     .lock()
                     .unwrap()
                     .stop(&session)
@@ -222,10 +260,15 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Code> {
 fn encode(v: Value) -> Result<Vec<u8>, Code> {
     serde_json::to_vec(&v).map_err(|_| Code::INTERNAL_SERVER_ERROR)
 }
+#[derive(Deserialize)]
+struct RouteParams {
+    id: Option<String>,
+    action: String,
+}
 async fn request(
     State(s): State<Arc<Service>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Route(action): Route<String>,
+    Route(RouteParams { id, action }): Route<RouteParams>,
     req: Request,
 ) -> Result<Response, Code> {
     let SocketAddr::V4(addr) = peer else {
@@ -270,7 +313,7 @@ async fn request(
     .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
     let bytes = tokio::task::spawn_blocking(move || {
         let _guard = permit;
-        s.dispatch(&action, &auth, &body)
+        s.dispatch(id.as_deref(), &action, &auth, &body)
     })
     .await
     .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
@@ -292,13 +335,13 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
     let key = bounded(&settings.state.join("key.der"))?;
     let cert = B64.decode(e.certificate)?;
     let socket = TcpListener::bind(e.listen)?;
-    let follow = settings.follow_playlist;
-    let service = Arc::new(Service::open(settings)?);
+    let service = Arc::new(Service::open(settings, shutdown.clone())?);
     service.write_metrics()?;
     let app = Router::new()
         .route("/healthz", get(|| async { Code::NO_CONTENT }))
         .route("/metrics", get(metrics::scrape))
         .route("/v1/{action}", post(request))
+        .route("/v1/targets/{id}/{action}", post(request))
         .with_state(service.clone());
     provider();
     tokio::runtime::Builder::new_multi_thread()
@@ -307,14 +350,8 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
         .build()?
         .block_on(async move {
             let config = RustlsConfig::from_der(vec![cert], key).await?;
-            if follow && !shutdown.load(Ordering::Acquire) {
-                let deck = &service.deck;
-                let revision = deck.approved.keys().next().context("missing local show")?;
-                service
-                    .player
-                    .lock()
-                    .unwrap()
-                    .follow(deck.clone(), revision.clone())?;
+            if !shutdown.load(Ordering::Acquire) {
+                service.follow()?;
             }
             let handle = Handle::new();
             let mut server = from_tcp_rustls(socket, config)?.handle(handle.clone());
@@ -349,7 +386,7 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
                     let closing = shutdown.load(Ordering::Acquire);
                     let svc = watcher.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        svc.player.lock().unwrap().monitor(&svc.state, closing);
+                        svc.monitor(closing);
                     })
                     .await;
                     if closing || result.is_err() {
@@ -357,13 +394,14 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
                     }
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
+                shutdown.store(true, Ordering::Release);
                 monitor.graceful_shutdown(Some(Duration::from_secs(2)));
             });
             let result = server
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await;
             export.abort();
-            service.player.lock().unwrap().close()?;
+            service.close()?;
             result?;
             Ok(json!({"ok":true,"state":"stopped"}))
         })

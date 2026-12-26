@@ -27,6 +27,14 @@ fn private(addr: SocketAddrV4) -> Result<()> {
     );
     Ok(())
 }
+// Used both when loading the manifest and before constructing a client URL.
+fn valid_target(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
 fn valid(id: &str) -> bool {
     id.len() == 64
         && id

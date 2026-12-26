@@ -5,7 +5,7 @@ mod recording;
 mod recording_tests;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, arrival};
-pub use playback::{Stats, play, play_frozen, play_frozen_observed};
+pub use playback::{FrozenCycle, Stats, play, play_frozen, play_frozen_observed};
 use recording::Recording;
 pub use recording::layout_fingerprint;
 use serde::{Deserialize, Serialize};

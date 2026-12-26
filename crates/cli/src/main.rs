@@ -66,6 +66,9 @@ enum Action {
     Remote {
         #[arg(long)]
         profile: PathBuf,
+        /// Named rig output for status, play or stop
+        #[arg(long)]
+        target: Option<String>,
         #[command(subcommand)]
         command: connected::Remote,
     },
@@ -219,7 +222,11 @@ fn run(cmd: Action) -> Result<Value> {
     match cmd {
         Action::Server { command } => command.run(),
         Action::Pair { invite, profile } => meowlights_connect::pair(&invite, &profile),
-        Action::Remote { profile, command } => command.run(&profile),
+        Action::Remote {
+            profile,
+            target,
+            command,
+        } => command.run(&profile, target.as_deref()),
         Action::Mcp { .. } => unreachable!("stdio handled separately"),
         Action::Project {
             file,
@@ -317,4 +324,61 @@ fn render(o: Options, video: bool, budget: Option<u32>) -> Result<Value> {
     }
     info["output"] = json!(o.out);
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rig_flags_exclude_legacy_output_options() {
+        let rig = [
+            "meowlights",
+            "server",
+            "run",
+            "--state",
+            "state",
+            "--rig",
+            "rig.json",
+        ];
+        let server_options = [
+            "--fps",
+            "24",
+            "--metrics-dir",
+            "metrics",
+            "--metrics-peer",
+            "127.0.0.1",
+        ];
+        assert!(Cli::try_parse_from(rig.into_iter().chain(server_options)).is_ok());
+        for conflict in [
+            &["--map", "map.json"][..],
+            &["--device", "pin.json"],
+            &["--allow", "project.json"],
+            &["--allow-show", "show.json"],
+            &["--follow-playlist"],
+        ] {
+            let Err(err) = Cli::try_parse_from(rig.into_iter().chain(conflict.iter().copied()))
+            else {
+                panic!("accepted mutually exclusive flags: {conflict:?}");
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn remote_target_stays_exact() {
+        let cli = Cli::try_parse_from([
+            "meowlights",
+            "remote",
+            "--profile",
+            "profile",
+            "--target",
+            "fir-west",
+            "status",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Action::Remote { target: Some(id), command: connected::Remote::Status, .. } if id == "fir-west")
+        );
+    }
 }

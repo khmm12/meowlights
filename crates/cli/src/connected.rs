@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::Subcommand;
 use meowlights_connect::{self as connect, Client, Role, Settings};
 use meowlights_studio::{Project, bounded, save};
@@ -47,6 +47,9 @@ pub enum Server {
         /// Atomically refresh meowlights.prom in an existing dedicated directory
         #[arg(long)]
         metrics_dir: Option<PathBuf>,
+        /// Local rig manifest defining named outputs and their trust policy
+        #[arg(long, conflicts_with_all = ["map", "device", "allow", "allow_show", "follow_playlist"])]
+        rig: Option<PathBuf>,
         /// Share geometry only with paired clients, never device credentials
         #[arg(long)]
         map: Option<PathBuf>,
@@ -77,6 +80,7 @@ impl Server {
                 state,
                 metrics_peer,
                 metrics_dir,
+                rig,
                 map,
                 device,
                 allow,
@@ -90,6 +94,7 @@ impl Server {
                         state,
                         metrics_peer,
                         metrics_dir,
+                        rig,
                         map,
                         device,
                         allow,
@@ -127,10 +132,15 @@ pub enum Remote {
     Stop { session: String },
 }
 impl Remote {
-    pub fn run(self, profile: &Path) -> Result<Value> {
+    pub fn run(self, profile: &Path, target: Option<&str>) -> Result<Value> {
+        ensure!(
+            target.is_none()
+                || matches!(self, Self::Status | Self::Play { .. } | Self::Stop { .. }),
+            "--target is only valid for status, play and stop"
+        );
         let c = Client::open(profile)?;
         match self {
-            Self::Status => c.status(),
+            Self::Status => c.status(target),
             Self::List => c.list(),
             Self::Push { file } => c.push(&Project::parse(&bounded(&file)?)?),
             Self::Pull { revision, out } => {
@@ -138,8 +148,8 @@ impl Remote {
                 save(&out, &project.canonical()?)?;
                 Ok(json!({"ok":true,"revision":revision,"project":out}))
             }
-            Self::Play { revision, instance } => c.play(&revision, &instance),
-            Self::Stop { session } => c.stop(&session),
+            Self::Play { revision, instance } => c.play(target, &revision, &instance),
+            Self::Stop { session } => c.stop(target, &session),
         }
     }
 }

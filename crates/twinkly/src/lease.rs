@@ -20,6 +20,26 @@ struct Pending {
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
+impl super::Controller {
+    /// Reject conflicting pins across the installation before any login, lock or write.
+    pub fn validate_set<'a>(pins: impl IntoIterator<Item = (&'a [u8], usize)>) -> Result<()> {
+        use std::collections::HashSet;
+        let mut identities = HashSet::new();
+        let mut http = HashSet::new();
+        let mut udp = HashSet::new();
+        for (bytes, count) in pins {
+            let pin = Target::parse(bytes, count)?;
+            ensure!(
+                identities.insert(pin.uid)
+                    && http.insert((pin.ip, pin.http_port))
+                    && udp.insert((pin.ip, pin.udp_port)),
+                "duplicate controller identity or endpoint"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Lease {
     pub fn acquire(target: &Target) -> Result<Self> {
         let dir = std::env::home_dir()
@@ -71,5 +91,26 @@ impl Lease {
             "approval expired or plan changed; re-plan"
         );
         self.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Controller;
+
+    #[test]
+    fn identity_and_transport_endpoints_must_each_be_unique() {
+        let pin = |uid: &str, http: u16, udp: u16| {
+            serde_json::json!({"ip":"127.0.0.1", "uid":uid, "code":"fixture",
+                "fw":"test", "playlist":"p", "count":2, "http_port":http, "udp_port":udp})
+            .to_string()
+        };
+        let a = pin("a", 4000, 5000);
+        let valid =
+            |b: String| Controller::validate_set([(a.as_bytes(), 2), (b.as_bytes(), 2)]).is_ok();
+        assert!(valid(pin("b", 4001, 5001)));
+        assert!(!valid(pin("a", 4001, 5001)));
+        assert!(!valid(pin("b", 4000, 5001)));
+        assert!(!valid(pin("b", 4001, 5000)));
     }
 }

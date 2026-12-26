@@ -145,16 +145,51 @@ impl Connection<'_> {
         stop: &AtomicBool,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
     ) -> Result<T> {
+        ensure!(
+            first.len() == self.0.target.count * 4,
+            "wrong initial frame size"
+        );
+        self.stream_inner(map, stop, || Ok(first), pump)
+    }
+
+    /// Sample the first frame after RT acquisition, immediately before sending it.
+    pub fn stream_sampled<'frame, T>(
+        &mut self,
+        map: &Layout,
+        first: impl FnOnce() -> &'frame [u8],
+        stop: &AtomicBool,
+        pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let stride = self.0.target.count * 4;
+        self.stream_inner(
+            map,
+            stop,
+            || {
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(first))
+                    .map_err(|_| anyhow::anyhow!("initial frame sampler panicked"))?;
+                ensure!(frame.len() == stride, "wrong initial frame size");
+                Ok(frame)
+            },
+            pump,
+        )
+    }
+
+    fn stream_inner<'frame, T>(
+        &mut self,
+        map: &Layout,
+        stop: &AtomicBool,
+        first: impl FnOnce() -> Result<&'frame [u8]>,
+        pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+    ) -> Result<T> {
         let control = &mut self.0;
         let pin = control.target;
-        ensure!(first.len() == pin.count * 4, "wrong initial frame size");
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.connect((pin.ip, pin.udp_port.unwrap_or(7777)))?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
         let sender = Sender {
             socket,
             token: control.token,
-            stride: first.len(),
+            stride: pin.count * 4,
         };
         let prior = control.preflight(map, stop)?;
         // A rejected acquisition is not a lease on some other sender's RT mode.
@@ -166,7 +201,7 @@ impl Connection<'_> {
             if stop.load(Ordering::Acquire) {
                 return Err(Yield::Cancelled.into());
             }
-            control.first(first)?;
+            control.first(first()?)?;
             control.require("rt")?;
             eprintln!("rt verified; first frame acknowledged");
             let done = AtomicBool::new(false);

@@ -45,32 +45,79 @@ pub fn play_frozen_observed(
     stride: usize,
     fps: u32,
     stop: &AtomicBool,
-    mut send: impl FnMut(&[u8], u64) -> Result<()>,
+    send: impl FnMut(&[u8], u64) -> Result<()>,
 ) -> Result<()> {
-    ensure!(
-        (1..=60).contains(&fps)
-            && stride > 0
-            && !data.is_empty()
-            && data.len().is_multiple_of(stride),
-        "invalid frozen cycle"
-    );
-    let fps = u64::from(fps);
-    let start = Instant::now();
-    let mut slot = 0;
-    while !stop.load(Relaxed) {
-        let now = start.elapsed();
-        let due = deadline(slot, fps);
-        if now < due {
-            thread::sleep((due - now).min(Duration::from_millis(20)));
-            continue;
-        }
-        let skipped = at(now, fps).saturating_sub(slot);
-        slot += skipped;
-        let pos = (slot % (data.len() / stride) as u64) as usize * stride;
-        send(&data[pos..pos + stride], skipped)?;
-        slot += 1;
+    FrozenCycle::new(data, stride, fps)?.play_observed(None, stop, send)
+}
+
+/// Validated, seekable view of an approved cycle's wire frames.
+pub struct FrozenCycle<'a> {
+    data: &'a [u8],
+    stride: usize,
+    fps: u64,
+}
+impl<'a> FrozenCycle<'a> {
+    pub fn new(data: &'a [u8], stride: usize, fps: u32) -> Result<Self> {
+        ensure!(
+            (1..=60).contains(&fps)
+                && stride > 0
+                && !data.is_empty()
+                && data.len().is_multiple_of(stride),
+            "invalid frozen cycle"
+        );
+        Ok(Self {
+            data,
+            stride,
+            fps: u64::from(fps),
+        })
     }
-    Ok(())
+
+    fn frame(&self, slot: u64) -> &'a [u8] {
+        let pos = (slot % (self.data.len() / self.stride) as u64) as usize * self.stride;
+        &self.data[pos..pos + self.stride]
+    }
+
+    /// Sample the wire frame at this phase of a monotonic timeline.
+    pub fn frame_at(&self, elapsed: Duration) -> &'a [u8] {
+        self.frame(at(elapsed, self.fps))
+    }
+
+    /// With a shared epoch, begin at the current phase without charging prior
+    /// slots as skips. Without one, begin on a new local clock at slot zero.
+    pub fn play_observed(
+        &self,
+        epoch: Option<Instant>,
+        stop: &AtomicBool,
+        mut send: impl FnMut(&[u8], u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut next = epoch.is_none().then_some(0);
+        let start = epoch.unwrap_or_else(Instant::now);
+        while !stop.load(Relaxed) {
+            match poll_slot(&mut next, start.elapsed(), self.fps) {
+                Ok((slot, skipped)) => send(self.frame(slot), skipped)?,
+                Err(wait) => thread::sleep(wait.min(Duration::from_millis(20))),
+            }
+        }
+        Ok(())
+    }
+}
+
+// A fresh join has no expected slot until its first frame. Once sending,
+// advance from the absolute epoch, not the previous send or sleep time.
+fn poll_slot(next: &mut Option<u64>, now: Duration, fps: u64) -> Result<(u64, u64), Duration> {
+    let (slot, skipped) = match *next {
+        Some(expected) => {
+            let due = deadline(expected, fps);
+            if now < due {
+                return Err(due - now);
+            }
+            let skipped = at(now, fps).saturating_sub(expected);
+            (expected + skipped, skipped)
+        }
+        None => (at(now, fps), 0),
+    };
+    *next = Some(slot + 1);
+    Ok((slot, skipped))
 }
 
 /// The producer must reclaim the previous allocation before staging another.
@@ -229,6 +276,24 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("panicked"));
     }
+    #[test]
+    fn synchronized_frames_wrap_and_only_count_skips_after_start() {
+        let cycle = FrozenCycle::new(&[10, 11, 20, 21, 30, 31, 40, 41], 2, 4).unwrap();
+        let mut next = None;
+        let ms = Duration::from_millis;
+
+        // The member sampled its HTTP frame late in the cycle. Starting the UDP
+        // pump at a later slot must not report the startup delay as missed frames.
+        assert_eq!(cycle.frame_at(ms(800)), &[40, 41]);
+        assert_eq!(cycle.frame_at(ms(1000)), &[10, 11]);
+        assert_eq!(poll_slot(&mut next, ms(1310), 4), Ok((5, 0)));
+        assert_eq!(cycle.frame_at(ms(1310)), &[20, 21]);
+        assert_eq!(poll_slot(&mut next, ms(1490), 4), Err(ms(10)));
+        assert_eq!(poll_slot(&mut next, ms(1500), 4), Ok((6, 0)));
+        assert_eq!(poll_slot(&mut next, ms(2280), 4), Ok((9, 2)));
+        assert_eq!(cycle.frame_at(ms(2280)), &[20, 21]);
+    }
+
     #[test]
     fn no_drift_or_early_slots() {
         for fps in 1..=60 {

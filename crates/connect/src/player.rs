@@ -1,18 +1,23 @@
 //! Only locally approved frames enter the playback clock. Uploads are inert.
 mod follow;
+mod timeline;
 use super::auth::random;
 use anyhow::{Context, Result, ensure};
-use meowlights_player::play_frozen_observed;
+use meowlights_player::FrozenCycle;
 use meowlights_studio::{Render, Workspace};
+use meowlights_twinkly::{Connection, Controller, Sender};
 use serde_json::{Value, json};
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+pub(crate) use timeline::Timeline;
 
 #[derive(Default)]
 pub(crate) struct Counters {
@@ -27,6 +32,7 @@ pub(crate) struct Deck {
     pub device: Option<Vec<u8>>,
     pub approved: BTreeMap<String, Render>,
     pub instance: String,
+    pub sync: Option<Arc<Timeline>>,
 }
 #[derive(Default)]
 struct Playback {
@@ -58,36 +64,44 @@ impl Playback {
         &self,
         deck: &Deck,
         totals: &Counters,
-        controller: Option<&mut meowlights_twinkly::Connection<'_>>,
+        controller: Option<&mut Connection<'_>>,
     ) -> Result<()> {
         let render = &deck.approved[&self.revision];
         let map = &deck.library.target.map;
-        let stride = map.leds() * 4;
-        let pump = |sender: Option<&meowlights_twinkly::Sender<'_>>| {
-            play_frozen_observed(
-                &render.data,
-                stride,
-                render.fps,
-                &self.stop,
-                |frame, skipped| {
-                    totals.skipped.fetch_add(skipped, Relaxed);
-                    if let Some(sender) = sender {
-                        sender.send(frame)?;
-                    } else {
-                        std::hint::black_box(frame);
-                    }
-                    self.frames.fetch_add(1, Relaxed);
-                    totals.frames.fetch_add(1, Relaxed);
-                    Ok(())
-                },
-            )
+        let cycle = FrozenCycle::new(&render.data, map.leds() * 4, render.fps)?;
+        // Preflight may take time or fail without ever sending a frame. Join
+        // only at the first-frame sample (or pump entry for simulated output).
+        let member = OnceCell::new();
+        let epoch = || {
+            deck.sync
+                .as_deref()
+                .map(|timeline| member.get_or_init(|| timeline.join(Instant::now)).epoch)
+        };
+        let first = || cycle.frame_at(epoch().map_or(Duration::ZERO, |start| start.elapsed()));
+        let pump = |sender: Option<&Sender<'_>>| {
+            cycle.play_observed(epoch(), &self.stop, |frame, skipped| {
+                totals.skipped.fetch_add(skipped, Relaxed);
+                if let Some(sender) = sender {
+                    sender.send(frame)?;
+                } else {
+                    std::hint::black_box(frame);
+                }
+                self.frames.fetch_add(1, Relaxed);
+                totals.frames.fetch_add(1, Relaxed);
+                Ok(())
+            })
+        };
+        let stream = |controller: &mut Connection<'_>| {
+            if deck.sync.is_some() {
+                controller.stream_sampled(map, first, &self.stop, |s| pump(Some(s)))
+            } else {
+                controller.stream(map, first(), &self.stop, |s| pump(Some(s)))
+            }
         };
         if let Some(controller) = controller {
-            controller.stream(map, &render.data[..stride], &self.stop, |s| pump(Some(s)))
+            stream(controller)
         } else if let Some(config) = &deck.device {
-            meowlights_twinkly::stream(config, map, &render.data[..stride], &self.stop, |s| {
-                pump(Some(s))
-            })
+            stream(&mut Controller::acquire(config, map)?.connect())
         } else {
             pump(None)
         }

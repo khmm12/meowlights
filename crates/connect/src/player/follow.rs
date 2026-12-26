@@ -102,7 +102,12 @@ pub(super) struct Follower {
     worker: JoinHandle<Result<()>>,
 }
 impl Player {
-    pub(crate) fn follow(&mut self, deck: Arc<Deck>, revision: String) -> Result<()> {
+    pub(crate) fn follow(
+        &mut self,
+        deck: Arc<Deck>,
+        revision: String,
+        mut controller: Controller,
+    ) -> Result<()> {
         ensure!(
             !self.closed && self.active.is_none() && self.following.is_none(),
             "busy or closed player"
@@ -111,10 +116,6 @@ impl Player {
             deck.approved.len() == 1 && deck.approved.contains_key(&revision),
             "expected one approved show"
         );
-        let mut controller = Controller::acquire(
-            deck.device.as_deref().context("missing device")?,
-            &deck.library.target.map,
-        )?;
         let state = Arc::new(Mutex::new(State::default()));
         let worker = {
             let state = state.clone();

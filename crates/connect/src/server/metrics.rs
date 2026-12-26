@@ -1,4 +1,4 @@
-//! Prometheus text format. Fixed series only: no identities, addresses or user input.
+//! Fixed metric families. Only validated local rig IDs become labels, never addresses or credentials.
 use super::{Code, ConnectInfo, Service, State, header};
 use anyhow::Result;
 use axum::response::{IntoResponse, Response};
@@ -10,16 +10,35 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+struct Sample<'a> {
+    output: &'a super::Output,
+    label: String,
+    status: serde_json::Value,
+    totals: Arc<crate::player::Counters>,
+}
 impl Service {
-    fn metrics(&self) -> Result<String> {
-        let count = self.deck.library.revisions()?.len();
-        let (status, totals) = {
-            let mut player = self.player.lock().unwrap();
-            (player.status(), player.totals.clone())
-        };
+    pub(super) fn metrics(&self) -> Result<String> {
+        let count = self.library().revisions()?.len();
+        let samples: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|output| {
+                let mut player = output.player.lock().unwrap();
+                Sample {
+                    output,
+                    label: output
+                        .id
+                        .as_ref()
+                        .map(|id| format!(r#"{{target="{id}"}}"#))
+                        .unwrap_or_default(),
+                    status: player.status(),
+                    totals: player.totals.clone(),
+                }
+            })
+            .collect();
         let mut out = String::new();
-        macro_rules! metric {
-            ($name:literal,$kind:literal,$help:literal,$val:expr) => {
+        macro_rules! describe {
+            ($name:literal,$kind:literal,$help:literal) => {
                 writeln!(
                     out,
                     concat!(
@@ -30,13 +49,23 @@ impl Service {
                         "\n# TYPE meowlights_",
                         $name,
                         " ",
-                        $kind,
-                        "\nmeowlights_",
-                        $name,
-                        " {}"
-                    ),
-                    $val
+                        $kind
+                    )
                 )?
+            };
+        }
+        macro_rules! metric {
+            ($name:literal,$kind:literal,$help:literal,$val:expr) => {
+                describe!($name, $kind, $help);
+                writeln!(out, concat!("meowlights_", $name, " {}"), $val)?
+            };
+        }
+        macro_rules! series {
+            ($s:ident,$name:literal,$kind:literal,$help:literal,$val:expr) => {
+                describe!($name, $kind, $help);
+                for $s in &samples {
+                    writeln!(out, concat!("meowlights_", $name, "{} {}"), $s.label, $val)?;
+                }
             };
         }
         metric!(
@@ -46,76 +75,87 @@ impl Service {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
         );
         metric!(
-            "live",
-            "gauge",
-            "Whether a hardware output is configured.",
-            u8::from(self.deck.device.is_some())
-        );
-        metric!(
-            "following",
-            "gauge",
-            "Whether automatic playback follows controller power cycles.",
-            u8::from(status["following"] == true)
-        );
-        metric!(
-            "playing",
-            "gauge",
-            "Whether the current session is playing.",
-            u8::from(status["state"] == "playing")
-        );
-        metric!(
-            "failed",
-            "gauge",
-            "Whether the last session ended with an error and no new session is active.",
-            u8::from(status["state"] == "failed")
-        );
-        metric!(
-            "target_fps",
-            "gauge",
-            "Configured frames per second.",
-            self.fps
-        );
-        metric!(
-            "leds",
-            "gauge",
-            "Output addresses in the render target.",
-            self.deck.library.target.map.leds()
-        );
-        metric!(
-            "approved",
-            "gauge",
-            "Cycles approved for playback.",
-            self.deck.approved.len()
-        );
-        metric!(
             "library_revisions",
             "gauge",
             "Published project revisions.",
             count
         );
-        metric!(
+        series!(
+            s,
+            "live",
+            "gauge",
+            "Whether a hardware output is configured.",
+            u8::from(s.output.deck.device.is_some())
+        );
+        series!(
+            s,
+            "following",
+            "gauge",
+            "Whether automatic playback follows controller power cycles.",
+            u8::from(s.status["following"] == true)
+        );
+        series!(
+            s,
+            "playing",
+            "gauge",
+            "Whether the current session is playing.",
+            u8::from(s.status["state"] == "playing")
+        );
+        series!(
+            s,
+            "failed",
+            "gauge",
+            "Whether the last session ended with an error and no new session is active.",
+            u8::from(s.status["state"] == "failed")
+        );
+        series!(
+            s,
+            "target_fps",
+            "gauge",
+            "Configured frames per second.",
+            self.fps
+        );
+        series!(
+            s,
+            "leds",
+            "gauge",
+            "Output addresses in the render target.",
+            s.output.deck.library.target.map.leds()
+        );
+        series!(
+            s,
+            "approved",
+            "gauge",
+            "Cycles approved for playback.",
+            s.output.deck.approved.len()
+        );
+        series!(
+            s,
             "sessions_total",
             "counter",
             "Playback workers started.",
-            totals.sessions.load(Relaxed)
+            s.totals.sessions.load(Relaxed)
         );
-        metric!(
+        series!(
+            s,
             "frames_total",
             "counter",
             "Successful frame pump calls including simulated playback, not UDP acknowledgements.",
-            totals.frames.load(Relaxed)
+            s.totals.frames.load(Relaxed)
         );
-        metric!(
+        series!(
+            s,
             "skipped_frames_total",
             "counter",
             "Frame slots skipped by the playback clock.",
-            totals.skipped.load(Relaxed)
+            s.totals.skipped.load(Relaxed)
         );
-        metric!(
+        series!(
+            s,
             "playback_failures_total",
             "counter",
             "Sessions ending with an error.",
-            totals.failures.load(Relaxed)
+            s.totals.failures.load(Relaxed)
         );
         Ok(out)
     }

@@ -1,12 +1,12 @@
 use super::{
     auth::{Credential, Role},
-    private, valid,
+    private, valid, valid_target,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_studio::{Project, Target, bounded, digest, save};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{borrow::Cow, collections::HashSet, path::Path, time::Duration};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 pub struct Client {
@@ -52,6 +52,17 @@ fn agent(endpoint: &super::Endpoint) -> Result<ureq::Agent> {
         .into();
     Ok(agent)
 }
+
+fn player_path(target: Option<&str>, action: &'static str) -> Result<Cow<'static, str>> {
+    match target {
+        None => Ok(Cow::Borrowed(action)),
+        Some(id) => {
+            ensure!(valid_target(id), "invalid target ID");
+            Ok(Cow::Owned(format!("targets/{id}/{action}")))
+        }
+    }
+}
+
 impl Client {
     fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
         let c = &self.credential;
@@ -70,6 +81,9 @@ impl Client {
             match status.as_u16() {
                 401 => "invalid, used, expired or revoked credential",
                 403 => "role does not permit this operation",
+                404 if action.starts_with("targets/") => "unknown target; check status",
+                404 if matches!(action, "play" | "stop") =>
+                    "no unnamed player; use --target with an ID from status",
                 409 => "player busy, stale session or revision not approved; check status",
                 413 => "request too large",
                 503 => "server busy; check status before retrying",
@@ -86,20 +100,48 @@ impl Client {
         let reply = self.post(action, &serde_json::to_vec(&body)?)?;
         Ok(serde_json::from_slice(&reply)?)
     }
-    pub fn status(&self) -> Result<Value> {
-        self.request("status", json!({}))
+    pub fn status(&self, target: Option<&str>) -> Result<Value> {
+        let status = self.request(&player_path(target, "status")?, json!({}))?;
+        if let Some(id) = target {
+            ensure!(
+                status["id"] == id,
+                "server returned the wrong target; check status"
+            );
+        }
+        Ok(status)
     }
-    pub fn setup(&self) -> Result<(Role, Target)> {
-        let status = self.status()?;
+
+    /// Fetch all geometries for this session, without selecting a default rig output.
+    pub fn setup(&self) -> Result<(Role, Vec<Target>)> {
+        let status = self.status(None)?;
         let role = serde_json::from_value(status["role"].clone())?;
-        let bytes = self.post("geometry", b"{}")?;
+        let Some(items) = status.get("targets") else {
+            return Ok((role, vec![self.geometry(None, &status)?]));
+        };
+        let items = items.as_array().context("invalid rig status")?;
+        ensure!((1..=32).contains(&items.len()), "invalid rig status");
+        let mut ids = HashSet::new();
+        let mut targets = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item["id"].as_str().context("missing target ID")?;
+            ensure!(ids.insert(id), "duplicate target ID");
+            targets.push(self.geometry(Some(id), item)?);
+        }
+        Ok((role, targets))
+    }
+
+    fn geometry(&self, id: Option<&str>, status: &Value) -> Result<Target> {
+        let bytes = self.post(&player_path(id, "geometry")?, b"{}")?;
         let mut target = Target::from_capture(&bytes, status["target"]["simulated"] == true)?;
         ensure!(
             target.info["map_sha256"] == status["target"]["map_sha256"],
             "server changed maps; reconnect"
         );
         target.info["connected"] = json!(true);
-        Ok((role, target))
+        if let Some(id) = id {
+            target.info["id"] = json!(id);
+        }
+        Ok(target)
     }
     pub fn list(&self) -> Result<Value> {
         self.request("list", json!({}))
@@ -119,11 +161,14 @@ impl Client {
         );
         Ok(result)
     }
-    pub fn play(&self, revision: &str, instance: &str) -> Result<Value> {
-        self.request("play", json!({"revision":revision,"instance":instance}))
+    pub fn play(&self, target: Option<&str>, revision: &str, instance: &str) -> Result<Value> {
+        self.request(
+            &player_path(target, "play")?,
+            json!({"revision":revision,"instance":instance}),
+        )
     }
-    pub fn stop(&self, session: &str) -> Result<Value> {
-        self.request("stop", json!({"session":session}))
+    pub fn stop(&self, target: Option<&str>, session: &str) -> Result<Value> {
+        self.request(&player_path(target, "stop")?, json!({"session":session}))
     }
 }
 pub fn pair(invite: &Path, profile: &Path) -> Result<Value> {
@@ -134,7 +179,28 @@ pub fn pair(invite: &Path, profile: &Path) -> Result<Value> {
         .as_str()
         .context("missing credential")?
         .into();
-    let status = client.status()?;
+    let status = client.status(None)?;
     save(profile, &serde_json::to_vec(&client.credential)?)?;
     Ok(json!({"ok":true,"role":status["role"],"id":client.credential.id}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_paths_use_exact_canonical_ids() {
+        assert_eq!(player_path(None, "play").unwrap(), "play");
+        assert_eq!(
+            player_path(Some("fir_2-west"), "status").unwrap(),
+            "targets/fir_2-west/status"
+        );
+        assert!(player_path(Some(&"a".repeat(32)), "geometry").is_ok());
+        assert!(player_path(Some(&"a".repeat(33)), "geometry").is_err());
+        for id in [
+            "", "Fir", "0fir", "../play", "a/b", "a?b", "a#b", "a%2fb", "a\\b", "a\n", "é",
+        ] {
+            assert!(player_path(Some(id), "stop").is_err(), "accepted {id:?}");
+        }
+    }
 }

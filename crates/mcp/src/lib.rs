@@ -1,5 +1,5 @@
 //! Local stdio adapter. Paired mode delegates only explicitly remote operations.
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_connect::{Client, Role};
 use meowlights_studio::{Project, Score, Workspace};
@@ -29,6 +29,8 @@ struct Lookup {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Asset {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
     /// Flat name ending in .lua, .wasm, or .mask.wasm for a transition.
     name: String,
     /// Lua text or standard base64 of a compiled WASM module.
@@ -51,6 +53,8 @@ struct Playlist {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Sample {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
     revision: String,
     name: String,
     /// Loop length in seconds, 1..60.
@@ -80,6 +84,8 @@ struct EffectPreview {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShowPreview {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
     revision: String,
     /// Frames per second, 1..60. Default 30.
     fps: Option<u32>,
@@ -90,18 +96,32 @@ struct ShowPreview {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Start {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
     revision: String,
     instance: String,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Stop {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
     session: String,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TargetChoice {
+    /// Exact ID from list_targets when selecting a rig output.
+    target: Option<String>,
+}
+
 #[derive(Clone)]
 struct Studio {
     remote: Option<Arc<Client>>,
-    workspace: Arc<Workspace>,
+    // At least one workspace, all with the same root. Only map-independent
+    // jobs can use the first workspace without going through target selection.
+    workspaces: Arc<[Workspace]>,
     slot: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
@@ -116,6 +136,18 @@ fn error(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
 }
 impl Studio {
+    fn select(&self, target: Option<&str>) -> Result<usize> {
+        match target {
+            Some(id) => self
+                .workspaces
+                .iter()
+                .position(|w| w.target.info["id"].as_str() == Some(id))
+                .context("unknown target; call list_targets"),
+            None if self.workspaces[0].target.info.get("id").is_none() => Ok(0),
+            None => bail!("target required on a rig; call list_targets"),
+        }
+    }
+
     async fn online(
         &self,
         f: impl FnOnce(&Client, &Workspace) -> Result<Value> + Send + 'static,
@@ -126,18 +158,49 @@ impl Studio {
         self.job(move |w| Ok(CallToolResult::structured(f(&client, w)?)))
             .await
     }
-    // Never block the protocol loop. Keep the permit until the worker actually exits.
+
+    async fn on_player(
+        &self,
+        target: Option<String>,
+        f: impl FnOnce(&Client, Option<&str>) -> Result<Value> + Send + 'static,
+    ) -> CallToolResult {
+        if let Err(e) = self.select(target.as_deref()) {
+            return error(e.to_string());
+        }
+        self.online(move |c, _| f(c, target.as_deref())).await
+    }
+
+    async fn target_job(
+        &self,
+        target: Result<usize>,
+        f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
+    ) -> CallToolResult {
+        match target {
+            Ok(index) => self.job_at(index, f).await,
+            Err(e) => error(e.to_string()),
+        }
+    }
+
     async fn job(
         &self,
+        f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
+    ) -> CallToolResult {
+        self.job_at(0, f).await
+    }
+
+    // Never block the protocol loop. Keep the permit until the worker actually exits.
+    async fn job_at(
+        &self,
+        index: usize,
         f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
     ) -> CallToolResult {
         let Ok(permit) = self.slot.clone().try_acquire_owned() else {
             return error("studio busy; retry serially".into());
         };
-        let w = self.workspace.clone();
+        let workspaces = self.workspaces.clone();
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            f(&w)
+            f(&workspaces[index])
         })
         .await
         {
@@ -150,16 +213,20 @@ impl Studio {
 #[tool_router]
 impl Studio {
     #[tool(
-        description = "List the session's pinned geometry. No discovery or direct device access."
+        description = "List the session's pinned geometries and any named output IDs. No discovery or direct device access."
     )]
     fn list_targets(&self) -> CallToolResult {
-        CallToolResult::structured(json!({"targets":[self.workspace.target.info]}))
+        let targets: Vec<_> = self.workspaces.iter().map(|w| &w.target.info).collect();
+        CallToolResult::structured(json!({"targets":targets}))
     }
     #[tool(
-        description = "Inspect the pinned map: 3d uses angular u, 2d horizontal u; y increases upward."
+        description = "Inspect the pinned map (target required on a rig): 3d uses angular u, 2d horizontal u; y increases upward."
     )]
-    fn inspect_layout(&self) -> CallToolResult {
-        CallToolResult::structured(self.workspace.target.info.clone())
+    fn inspect_layout(&self, Parameters(p): Parameters<TargetChoice>) -> CallToolResult {
+        match self.select(p.target.as_deref()) {
+            Ok(index) => CallToolResult::structured(self.workspaces[index].target.info.clone()),
+            Err(e) => error(e.to_string()),
+        }
     }
     #[tool(description = "List assets and current playlist in an immutable revision.")]
     async fn list_effects(&self, Parameters(p): Parameters<Revision>) -> CallToolResult {
@@ -179,7 +246,7 @@ impl Studio {
         description = "Check Lua or compiled WASM and sample at t=0 without saving. Lua returns function(x,y,z,u,t,seed) returning r,g,b,w in 0..255; only math, no random."
     )]
     async fn validate_effect(&self, Parameters(p): Parameters<Asset>) -> CallToolResult {
-        self.job(move |w| {
+        self.target_job(self.select(p.target.as_deref()), move |w| {
             Ok(CallToolResult::structured(Project::validate(
                 &w.target, &p.name, &p.source,
             )?))
@@ -190,7 +257,7 @@ impl Studio {
         description = "Create or replace one asset. Omit revision for first save only. Use the returned revision on your next call."
     )]
     async fn save_effect(&self, Parameters(p): Parameters<Save>) -> CallToolResult {
-        self.job(move |w| {
+        self.target_job(self.select(p.asset.target.as_deref()), move |w| {
             let mut draft = w.draft(p.revision.as_deref())?;
             draft.set_effect(&w.target, p.asset.name, p.asset.source)?;
             Ok(CallToolResult::structured(w.store(&draft)?))
@@ -201,14 +268,16 @@ impl Studio {
         description = "Measure movement, seam, brightness jumps and coverage for a complete effect loop."
     )]
     async fn analyze_effect(&self, Parameters(p): Parameters<Sample>) -> CallToolResult {
-        self.job(move |w| Ok(CallToolResult::structured(p.render(w)?.info)))
-            .await
+        self.target_job(self.select(p.target.as_deref()), move |w| {
+            Ok(CallToolResult::structured(p.render(w)?.info))
+        })
+        .await
     }
     #[tool(
         description = "Render effect metrics and eight JPEG panels in time order; optional local MP4."
     )]
     async fn preview_effect(&self, Parameters(p): Parameters<EffectPreview>) -> CallToolResult {
-        self.job(move |w| {
+        self.target_job(self.select(p.sample.target.as_deref()), move |w| {
             Ok(image(
                 w.preview(p.sample.render(w)?, p.video.unwrap_or(false))?,
             ))
@@ -230,7 +299,7 @@ impl Studio {
         description = "Render a full playlist cycle including fades. Return metrics and a JPEG contact sheet; optional local MP4."
     )]
     async fn preview_playlist(&self, Parameters(p): Parameters<ShowPreview>) -> CallToolResult {
-        self.job(move |w| {
+        self.target_job(self.select(p.target.as_deref()), move |w| {
             let project = w.load(&p.revision)?;
             let fps = p.fps.unwrap_or(30);
             let video = p.video.unwrap_or(false);
@@ -243,10 +312,13 @@ impl Studio {
         .await
     }
     #[tool(
-        description = "Read paired player state, session ID, instance, live flag and approved revisions. Check before playback."
+        description = "Read state, session ID, instance, live flag and approved revisions. Omit target for all rig outputs. Check before playback."
     )]
-    async fn player_status(&self) -> CallToolResult {
-        self.online(|c, _| c.status()).await
+    async fn player_status(&self, Parameters(p): Parameters<TargetChoice>) -> CallToolResult {
+        match p.target {
+            Some(_) => self.on_player(p.target, Client::status).await,
+            None => self.online(|c, _| c.status(None)).await,
+        }
     }
     #[tool(description = "List available immutable revisions on the private server.")]
     async fn list_projects(&self) -> CallToolResult {
@@ -269,14 +341,15 @@ impl Studio {
         description = "Start an approved revision on an idle player only on explicit request. May control real lights! Pass current instance from player_status, then verify state and frames."
     )]
     async fn play_project(&self, Parameters(p): Parameters<Start>) -> CallToolResult {
-        self.online(move |c, _| c.play(&p.revision, &p.instance))
+        self.on_player(p.target, move |c, id| c.play(id, &p.revision, &p.instance))
             .await
     }
     #[tool(
         description = "Stop a specific playback session on explicit request. May affect real lights. Check player_status afterward."
     )]
     async fn stop_player(&self, Parameters(p): Parameters<Stop>) -> CallToolResult {
-        self.online(move |c, _| c.stop(&p.session)).await
+        self.on_player(p.target, move |c, id| c.stop(id, &p.session))
+            .await
     }
 }
 #[tool_handler(router = self.tool_router)]
@@ -284,21 +357,25 @@ impl ServerHandler for Studio {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("meowlights",env!("CARGO_PKG_VERSION")))
-            .with_instructions(if self.remote.is_some(){"Local authoring with paired library. Pulling is not approval. Keep local drafts private unless asked. Never start or stop playback without an explicit request; verify live flag, approved revision, instance and session via player_status."}else{"Offline only. Inspect layout, save effects serially chaining revision digests, review previews, then save and preview the playlist. No publishing or device access."})
+            .with_instructions(if self.remote.is_some(){"Local authoring with a paired library. For a rig, use the exact ID from list_targets for map-dependent tools and playback controls; player_status without a target lists all outputs. Pulling is not approval. Keep local drafts private unless asked. Never start or stop playback without an explicit request; verify live flag, approved revision, instance and session via player_status."}else{"Offline only. Inspect layout, save effects serially chaining revision digests, review previews, then save and preview the playlist. No publishing or device access."})
     }
 }
 pub fn serve(workspace: Workspace) -> Result<()> {
-    launch(workspace, None, None)
+    launch(vec![workspace], None, None)
 }
 pub fn connected(path: &std::path::Path, c: Client) -> Result<()> {
-    let (role, target) = c.setup()?;
-    launch(
-        Workspace::open(path, target)?,
-        Some(Arc::new(c)),
-        Some(role),
-    )
+    let (role, targets) = c.setup()?;
+    let workspaces = targets
+        .into_iter()
+        .map(|target| Workspace::open(path, target))
+        .collect::<Result<Vec<_>>>()?;
+    launch(workspaces, Some(Arc::new(c)), Some(role))
 }
-fn launch(workspace: Workspace, remote: Option<Arc<Client>>, role: Option<Role>) -> Result<()> {
+fn launch(
+    workspaces: Vec<Workspace>,
+    remote: Option<Arc<Client>>,
+    role: Option<Role>,
+) -> Result<()> {
     let mut tool_router = Studio::tool_router();
     if role.is_none() {
         for name in ["player_status", "list_projects", "pull_project"] {
@@ -315,7 +392,7 @@ fn launch(workspace: Workspace, remote: Option<Arc<Client>>, role: Option<Role>)
     }
     let studio = Studio {
         remote,
-        workspace: Arc::new(workspace),
+        workspaces: workspaces.into(),
         slot: Arc::new(Semaphore::new(1)),
         tool_router,
     };
@@ -330,4 +407,33 @@ fn launch(workspace: Workspace, remote: Option<Arc<Client>>, role: Option<Role>)
                 .await?;
             Ok(())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targeted_arguments_remain_flat_and_optional_for_legacy_calls() {
+        let mut preview = json!({"revision":"r","name":"sample.lua","seconds":1});
+        let without_target: EffectPreview = serde_json::from_value(preview.clone()).unwrap();
+        assert!(without_target.sample.target.is_none());
+        preview["target"] = json!("fir-west");
+        let named: EffectPreview = serde_json::from_value(preview.clone()).unwrap();
+        assert_eq!(named.sample.target.as_deref(), Some("fir-west"));
+        assert_eq!(named.sample.seconds, 1);
+        preview["targte"] = json!("typo");
+        assert!(serde_json::from_value::<EffectPreview>(preview).is_err());
+        assert!(
+            serde_json::from_value::<TargetChoice>(json!({}))
+                .unwrap()
+                .target
+                .is_none()
+        );
+
+        let schema = serde_json::to_value(schemars::schema_for!(EffectPreview)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(properties.contains_key("target") && properties.contains_key("seconds"));
+        assert!(!properties.contains_key("sample"));
+    }
 }
