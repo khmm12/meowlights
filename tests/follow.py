@@ -54,9 +54,11 @@ class WatchController(Controller):
 
 
 class WatchServer(HTTPServer):
-    def __init__(self, case):
+    def __init__(self, case, uid, capture):
         super().__init__((LOOPBACK, 0), WatchController)
         self.case = case
+        self.uid, self.layout = uid, capture
+        self.contacts = 0
         self.writes: list[str] = []
         self.frames: list[tuple[int, bytes]] = []
         self.errors: list[str] = []
@@ -67,11 +69,16 @@ class WatchServer(HTTPServer):
         self.first: bytes | None = None
         self.done = threading.Event()
 
+    def get_request(self):
+        request = super().get_request()
+        self.contacts += 1  # Even a pre-login identity check counts as contact.
+        return request
+
 
 @contextmanager
-def controller(root, case):
+def controller(root, case, *, uid="fixture", capture=layout):
     with (
-        WatchServer(case) as s,
+        WatchServer(case, uid, capture) as s,
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
     ):
         udp.bind((LOOPBACK, 0))
@@ -79,7 +86,7 @@ def controller(root, case):
             root / "pin.json",
             dict(
                 ip=LOOPBACK,
-                uid="fixture",
+                uid=uid,
                 code="TEST",
                 fw="test",
                 count=count,
@@ -131,7 +138,7 @@ class CLI:
         self.admin("init", "--listen", f"{LOOPBACK}:{port}")
 
     @contextmanager
-    def server(self, *args, failed_release=False):
+    def server(self, *args, failed_release=False, pair=True):
         cmd = [self.exe, "server", "run", "--state", self.state, *args]
         log = self.root / "server.log"
         with log.open("wb") as stream, sp.Popen(cmd, stdout=stream, stderr=stream) as proc:
@@ -142,9 +149,10 @@ class CLI:
 
             try:
                 wait_for("HTTPS listener", listening)
-                invite = self.root / "operator.invite"
-                self.admin("invite", "--role", "operator", "-o", invite)
-                self.run("pair", invite, "--profile", self.profile)
+                if pair:
+                    invite = self.root / "operator.invite"
+                    self.admin("invite", "--role", "operator", "-o", invite)
+                    self.run("pair", invite, "--profile", self.profile)
                 yield
             finally:
                 if proc.poll() is None:

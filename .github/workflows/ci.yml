@@ -61,6 +61,7 @@ jobs:
           python3 tests/show.py target/release/meowlights
           python3 tests/player.py target/release/meowlights
           python3 tests/follow.py target/release/meowlights
+          python3 tests/rig.py target/release/meowlights
           python3 tests/library.py target/release/meowlights
       - name: End-to-end Agent Kit (official Python MCP client)
         run: |
@@ -68,6 +69,7 @@ jobs:
           "$RUNNER_TEMP/agent-test/bin/python" -m pip install mcp==2.0.0
           "$RUNNER_TEMP/agent-test/bin/python" tests/agent.py target/release/meowlights
           "$RUNNER_TEMP/agent-test/bin/python" tests/connected.py target/release/meowlights
+          "$RUNNER_TEMP/agent-test/bin/python" tests/rig_mcp.py target/release/meowlights
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bin-x86_64-unknown-linux-gnu

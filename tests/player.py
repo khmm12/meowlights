@@ -36,7 +36,7 @@ class Controller(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if path == "gestalt" and not post:
             return self.reply(
-                uuid="fixture",
+                uuid=getattr(s, "uid", "fixture"),
                 product_code="TEST",
                 bytes_per_led=4,
                 led_profile="RGBW",
@@ -79,7 +79,7 @@ class Controller(BaseHTTPRequestHandler):
             s.maps += 1
             if s.case == "remap" and s.maps >= 2:
                 return self.reply(**{**layout, "coordinates": layout["coordinates"][::-1]})
-            return self.reply(**layout)
+            return self.reply(**getattr(s, "layout", layout))
         elif path == "playlist":
             return self.reply(
                 unique_id="list", entries=[{"unique_id": i} for i in ["zero", "one"]]
