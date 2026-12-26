@@ -237,7 +237,8 @@ def exercise(case, folder):
         print("PASS", case, len(s.frames), "UDP frames")
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
-    for case in ("wrong", "off", "remap", "nack", "override", "reload"):
-        exercise(case, Path(tmp))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
+        for case in ("wrong", "off", "remap", "nack", "override", "reload"):
+            exercise(case, Path(tmp))

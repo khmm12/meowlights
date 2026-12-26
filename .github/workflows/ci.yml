@@ -71,3 +71,4 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/agent-test"
           "$RUNNER_TEMP/agent-test/bin/python" -m pip install mcp==2.0.0
           "$RUNNER_TEMP/agent-test/bin/python" tests/agent.py target/release/meowlights
+          "$RUNNER_TEMP/agent-test/bin/python" tests/connected.py target/release/meowlights
