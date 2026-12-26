@@ -92,7 +92,19 @@ def run(root):
     sample = "examples/winter.meow.json"
     rev = cli("project", sample)["revision"]
     with sp.Popen(
-        [exe, "server", "run", "--state", state, "--allow", sample],
+        [
+            exe,
+            "server",
+            "run",
+            "--state",
+            state,
+            "--allow",
+            sample,
+            "--metrics-dir",
+            root,
+            "--metrics-peer",
+            "127.0.0.1",
+        ],
         stderr=sp.PIPE,
         stdout=sp.PIPE,
         text=True,
@@ -100,6 +112,8 @@ def run(root):
         try:
             assert server.stderr is not None
             assert "listening" in server.stderr.readline()
+            assert admin("health")["ok"]
+            assert "meowlights_live 0" in (root / "meowlights.prom").read_text()
             # A different (even equally local) issuer must never be accepted.
             other = root / "other"
             cli("server", "init", "--state", other, "--listen", f"127.0.0.1:{port}")
@@ -160,7 +174,37 @@ def run(root):
             remote("operator", "play", rev, "--instance", instance, bad=True)
             remote("operator", "stop", "stale", bad=True)
             assert remote("operator", "status")["state"] == "playing"
+
+            def metrics():
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                cert = json.loads((root / "reader").read_bytes())["endpoint"]["certificate"]
+                ctx.load_verify_locations(cadata=base64.b64decode(cert))
+                c = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=5)
+                c.request("GET", "/metrics")
+                res = c.getresponse()
+                assert res.status == 200 and res.getheader("Content-Type").startswith(
+                    "text/plain"
+                )
+                data = res.read().decode()
+                c.close()
+                assert not any(
+                    key in data
+                    for key in [session, instance, rev, ids["operator"], "lua", "token"]
+                )
+                return dict(
+                    line.split() for line in data.splitlines() if not line.startswith("#")
+                )
+
+            m = metrics()
+            assert int(m["meowlights_frames_total"]) > 0 and m["meowlights_playing"] == "1"
+            assert (
+                m["meowlights_approved"] == "1" and m["meowlights_library_revisions"] == "2"
+            )
             remote("operator", "stop", session)
+            n = metrics()
+            assert n["meowlights_playing"] == "0" and int(
+                n["meowlights_frames_total"]
+            ) >= int(m["meowlights_frames_total"])
             invite = root / "temporary.invite"
             grant = admin("invite", "--role", "operator", "--out", invite)["id"]
             cli("pair", invite, "--profile", root / "temporary")
@@ -250,6 +294,9 @@ def run(root):
                     cadata=base64.b64decode(profile["endpoint"]["certificate"])
                 )
                 conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=5)
+                conn.request("GET", "/metrics")
+                assert conn.getresponse().status == 404
+                conn.close()
                 conn.request("POST", "/v1/geometry", b"{}")
                 res = conn.getresponse()
                 assert res.status == 401

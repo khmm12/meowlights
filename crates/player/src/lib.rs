@@ -2,7 +2,7 @@
 mod playback;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, arrival};
-pub use playback::{Stats, play, play_frozen};
+pub use playback::{Stats, play, play_frozen, play_frozen_observed};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

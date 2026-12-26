@@ -1,7 +1,7 @@
 //! Only locally approved frames enter the playback clock. Uploads are inert.
 use super::auth::random;
 use anyhow::{Context, Result, ensure};
-use meowlights_player::play_frozen;
+use meowlights_player::play_frozen_observed;
 use meowlights_studio::{Render, Workspace};
 use serde_json::{Value, json};
 use std::{
@@ -12,6 +12,14 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub frames: AtomicU64,
+    pub skipped: AtomicU64,
+    pub sessions: AtomicU64,
+    pub failures: AtomicU64,
+}
 
 pub(crate) struct Deck {
     pub library: Workspace,
@@ -32,6 +40,7 @@ pub(crate) struct Player {
     active: Option<Session>,
     failed: bool,
     closed: bool,
+    pub totals: Arc<Counters>,
 }
 impl Player {
     fn finish(&mut self) {
@@ -48,6 +57,9 @@ impl Player {
                     true
                 }
             };
+            if self.failed {
+                self.totals.failures.fetch_add(1, Relaxed);
+            }
         }
     }
     pub fn monitor(&mut self, state: &std::path::Path, shutdown: bool) {
@@ -112,6 +124,7 @@ impl Player {
         let id = random()?;
         let worker = {
             let frames = frames.clone();
+            let totals = self.totals.clone();
             let stop = stop.clone();
             let revision = revision.clone();
             thread::Builder::new()
@@ -121,15 +134,23 @@ impl Player {
                     let map = &deck.library.target.map;
                     let stride = map.leds() * 4;
                     let pump = |sender: Option<&meowlights_twinkly::Sender<'_>>| {
-                        play_frozen(&render.data, stride, render.fps, &stop, |frame| {
-                            if let Some(sender) = sender {
-                                sender.send(frame)?;
-                            } else {
-                                std::hint::black_box(frame);
-                            }
-                            frames.fetch_add(1, Relaxed);
-                            Ok(())
-                        })
+                        play_frozen_observed(
+                            &render.data,
+                            stride,
+                            render.fps,
+                            &stop,
+                            |frame, skipped| {
+                                totals.skipped.fetch_add(skipped, Relaxed);
+                                if let Some(sender) = sender {
+                                    sender.send(frame)?;
+                                } else {
+                                    std::hint::black_box(frame);
+                                }
+                                frames.fetch_add(1, Relaxed);
+                                totals.frames.fetch_add(1, Relaxed);
+                                Ok(())
+                            },
+                        )
                     };
                     if let Some(config) = &deck.device {
                         meowlights_twinkly::stream(
@@ -145,6 +166,7 @@ impl Player {
                 })
                 .context("start worker")?
         };
+        self.totals.sessions.fetch_add(1, Relaxed);
         self.active = Some(Session {
             grant,
             id: id.clone(),
@@ -177,6 +199,7 @@ mod tests {
                 frames: Arc::default(),
                 worker: thread::spawn(|| anyhow::bail!("restore failed")),
             }),
+            totals: Arc::default(),
             ..Default::default()
         };
         assert!(player.close().is_err());

@@ -22,24 +22,37 @@ impl Client {
             valid(&credential.id) && valid(&credential.token),
             "invalid profile"
         );
-        let der = B64.decode(&credential.endpoint.certificate)?;
-        let roots = RootCerts::new_with_certs(&[Certificate::from_der(&der).to_owned()]);
-        let tls = TlsConfig::builder()
-            .root_certs(roots)
-            .unversioned_rustls_crypto_provider(
-                rustls::crypto::aws_lc_rs::default_provider().into(),
-            )
-            .build();
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = agent(&credential.endpoint)?;
         Ok(Self { credential, agent })
     }
+}
+
+pub fn health(state: &Path) -> Result<Value> {
+    let endpoint = super::auth::endpoint(state)?;
+    let reply = agent(&endpoint)?
+        .get(format!("https://{}/healthz", endpoint.listen))
+        .call()?;
+    ensure!(reply.status().is_success(), "server is not ready");
+    Ok(json!({"ok":true}))
+}
+fn agent(endpoint: &super::Endpoint) -> Result<ureq::Agent> {
+    let der = B64.decode(&endpoint.certificate)?;
+    let roots = RootCerts::new_with_certs(&[Certificate::from_der(&der).to_owned()]);
+    let tls = TlsConfig::builder()
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    Ok(agent)
+}
+impl Client {
     fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
         let c = &self.credential;
         let url = format!("https://{}/v1/{action}", c.endpoint.listen);

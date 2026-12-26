@@ -36,6 +36,17 @@ pub fn play_frozen(
     stop: &AtomicBool,
     mut send: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    play_frozen_observed(data, stride, fps, stop, |frame, _| send(frame))
+}
+
+/// The second callback argument is the number of skipped slots before this frame.
+pub fn play_frozen_observed(
+    data: &[u8],
+    stride: usize,
+    fps: u32,
+    stop: &AtomicBool,
+    mut send: impl FnMut(&[u8], u64) -> Result<()>,
+) -> Result<()> {
     ensure!(
         (1..=60).contains(&fps)
             && stride > 0
@@ -53,9 +64,10 @@ pub fn play_frozen(
             thread::sleep((due - now).min(Duration::from_millis(20)));
             continue;
         }
-        slot = slot.max(at(now, fps));
+        let skipped = at(now, fps).saturating_sub(slot);
+        slot += skipped;
         let pos = (slot % (data.len() / stride) as u64) as usize * stride;
-        send(&data[pos..pos + stride])?;
+        send(&data[pos..pos + stride], skipped)?;
         slot += 1;
     }
     Ok(())

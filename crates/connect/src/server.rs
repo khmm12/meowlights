@@ -10,7 +10,7 @@ use axum::{
     extract::{ConnectInfo, Path as Route, Request, State},
     http::{StatusCode as Code, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use axum_server::{Handle, from_tcp_rustls, tls_rustls::RustlsConfig};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
@@ -30,7 +30,11 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod metrics;
+
 pub struct Settings {
+    pub metrics_dir: Option<PathBuf>,
+    pub metrics_peer: Option<std::net::Ipv4Addr>,
     pub state: PathBuf,
     pub map: Option<PathBuf>,
     pub device: Option<PathBuf>,
@@ -38,6 +42,9 @@ pub struct Settings {
     pub fps: u32,
 }
 struct Service {
+    metrics_dir: Option<PathBuf>,
+    metrics_peer: Option<std::net::Ipv4Addr>,
+    fps: u32,
     state: PathBuf,
     geometry: Vec<u8>,
     deck: Arc<Deck>,
@@ -49,6 +56,8 @@ struct Service {
 impl Service {
     fn open(settings: Settings) -> Result<Self> {
         let Settings {
+            metrics_dir,
+            metrics_peer,
             state,
             map,
             device,
@@ -89,6 +98,9 @@ impl Service {
             instance: auth::random()?,
         });
         Ok(Self {
+            metrics_dir,
+            metrics_peer,
+            fps,
             state,
             geometry,
             deck,
@@ -252,12 +264,18 @@ async fn request(
 }
 
 pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
+    if let Some(peer) = settings.metrics_peer {
+        super::private(std::net::SocketAddrV4::new(peer, 1))?;
+    }
     let e = auth::endpoint(&settings.state)?;
     let key = bounded(&settings.state.join("key.der"))?;
     let cert = B64.decode(e.certificate)?;
     let socket = TcpListener::bind(e.listen)?;
     let service = Arc::new(Service::open(settings)?);
+    service.write_metrics()?;
     let app = Router::new()
+        .route("/healthz", get(|| async { Code::NO_CONTENT }))
+        .route("/metrics", get(metrics::scrape))
         .route("/v1/{action}", post(request))
         .with_state(service.clone());
     provider();
@@ -274,6 +292,22 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
                 .http1()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10));
+            let exporter = service.clone();
+            let export = tokio::spawn(async move {
+                if exporter.metrics_dir.is_none() {
+                    return;
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let svc = exporter.clone();
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || svc.write_metrics()).await,
+                        Ok(Ok(()))
+                    ) {
+                        eprintln!("could not refresh metrics textfile");
+                    }
+                }
+            });
             let monitor = handle.clone();
             let watcher = service.clone();
             tokio::spawn(async move {
@@ -297,6 +331,7 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
             let result = server
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await;
+            export.abort();
             service.player.lock().unwrap().close()?;
             result?;
             Ok(json!({"ok":true,"state":"stopped"}))

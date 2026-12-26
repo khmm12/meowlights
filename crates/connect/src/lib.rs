@@ -5,7 +5,7 @@ mod player;
 mod server;
 use anyhow::{Result, ensure};
 pub use auth::{Role, init, invite, revoke};
-pub use client::{Client, pair};
+pub use client::{Client, health, pair};
 use serde::{Deserialize, Serialize};
 pub use server::{Settings, run};
 use std::net::SocketAddrV4;

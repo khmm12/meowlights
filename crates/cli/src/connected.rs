@@ -21,6 +21,11 @@ pub enum Server {
         #[arg(long, default_value = "127.0.0.1:7491")]
         listen: SocketAddrV4,
     },
+    /// Probe the configured HTTPS server with its pinned certificate
+    Health {
+        #[arg(long)]
+        state: PathBuf,
+    },
     /// Create a private one-use invitation valid for ten minutes
     Invite {
         #[arg(long)]
@@ -40,6 +45,12 @@ pub enum Server {
     Run {
         #[arg(long)]
         state: PathBuf,
+        /// Allow GET /metrics from this exact private IPv4 address only
+        #[arg(long)]
+        metrics_peer: Option<std::net::Ipv4Addr>,
+        /// Atomically refresh meowlights.prom in an existing dedicated directory
+        #[arg(long)]
+        metrics_dir: Option<PathBuf>,
         /// Share geometry only with paired clients, never device credentials
         #[arg(long)]
         map: Option<PathBuf>,
@@ -56,11 +67,14 @@ pub enum Server {
 impl Server {
     pub fn run(self) -> Result<Value> {
         match self {
+            Self::Health { state } => connect::health(&state),
             Self::Init { state, listen } => connect::init(&state, listen),
             Self::Invite { state, role, out } => connect::invite(&state, role, &out),
             Self::Revoke { state, id } => connect::revoke(&state, &id),
             Self::Run {
                 state,
+                metrics_peer,
+                metrics_dir,
                 map,
                 device,
                 allow,
@@ -72,6 +86,8 @@ impl Server {
                 connect::run(
                     Settings {
                         state,
+                        metrics_peer,
+                        metrics_dir,
                         map,
                         device,
                         allow,

@@ -4,7 +4,7 @@ members = ["crates/core", "crates/sdk", "crates/cli", "crates/player", "crates/t
 default-members = ["crates/cli"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 license = "MIT"
 repository = "https://github.com/khmm12/meowlights"
 edition = "2024"
