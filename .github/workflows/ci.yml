@@ -65,3 +65,9 @@ jobs:
           python3 tests/show.py target/release/meowlights
           python3 tests/player.py target/release/meowlights
           python3 tests/library.py target/release/meowlights
+      - name: End-to-end Agent Kit (official Python MCP client)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/agent-test"
+          "$RUNNER_TEMP/agent-test/bin/python" -m pip install mcp==2.0.0
+          "$RUNNER_TEMP/agent-test/bin/python" tests/agent.py target/release/meowlights
