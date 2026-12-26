@@ -297,10 +297,13 @@ def run(root):
                 conn.request("GET", "/metrics")
                 assert conn.getresponse().status == 404
                 conn.close()
-                conn.request("POST", "/v1/geometry", b"{}")
+                # Authentication precedes body reads. A rejected request may
+                # close the socket before a second POST can reuse it.
+                conn.request("POST", "/v1/geometry")
                 res = conn.getresponse()
                 assert res.status == 401
                 res.read()
+                conn.close()
                 auth = "Bearer " + profile["id"] + "." + profile["token"]
                 conn.request("POST", "/v1/geometry", b"{}", headers={"Authorization": auth})
                 res = conn.getresponse()
