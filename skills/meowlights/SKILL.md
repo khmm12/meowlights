@@ -1,7 +1,7 @@
 ---
 name: meowlights
 description: Use for MeowLights effects. Build, preview and export.
-version: 0.2.0
+version: 0.3.0
 ---
 # MeowLights • offline effect author
 
@@ -25,3 +25,6 @@ Use normalized coordinates: `x,z` in [-1,1], `y` from 0 to 1 upwards, `z=0` on p
 
 ## Offline show
 For a sequence, use `examples/show.json` as a starting point. Use score-relative paths, a positive fade no longer than the shortest scene, and a transition on the incoming scene (first for wrap). Build each mask with `./meowlights build --transition transitions/helix.rs -o transitions/helix.wasm` or reuse the supplied modules. Omit the mask for a uniform smooth fade. Compile the exact full cycle with `./meowlights --json show SCORE --preview NEW.mp4 --export NEW_DIR` and the selected map. Check hashes, transitions and wrap. Use `serve SCORE --duration 10` without a device only for offline scheduling tests. The cycle is pre-rendered; edit scripts or replace WASM assets, not the live frame buffer. Never test a physical controller from this skill.
+
+## Estimate autonomous storage offline
+Use `library plan RECIPE --map MAP --snapshot SNAPSHOT` only with a saved snapshot for the correct installation. Check `budget.fits` rather than `ok`. Budget counts distinct new movies plus four guard frames each. Repeat a cue, not the upload, for a longer dwell. A saved snapshot is historical, not live capacity. Never invoke `library apply` from an effect-authoring task. Keep collection input, exports and snapshots in private local storage.

@@ -8,7 +8,7 @@ Write one light effect and try it on different RGBW installations. MeowLights sa
 
 *Fireflies, a [Lua script](effects/fireflies.lua) running on the included 360-point virtual spruce. The GIF is a screen approximation, not footage of a physical tree.*
 
-**0.2.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. Only `serve --device` opts into experimental Twinkly streaming. No cloud account, device discovery or permanent movie writes. Not affiliated with Twinkly.
+**0.3.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. `--device` opts into live access. Only `library apply` writes onboard movies or playlists. No cloud account or device discovery. Not affiliated with Twinkly.
 
 ## First preview
 
@@ -91,13 +91,13 @@ done
 
 ### Optional Twinkly transport (experimental)
 
-**Only `serve --device` contacts hardware.** This takes over one Gen II RGBW controller, not an entire group. Stop other streamers first: even a login can disturb another session. Use a trusted LAN; the controller protocol uses plaintext HTTP and UDP. Supply a private JSON file outside Git with `ip` (private IPv4), `uid` (device UUID), `code` (product code), `fw` (firmware string), `count` (LED count) and `playlist` (onboard playlist UUID). No credentials in the file. Preview offline first.
+**`serve --device` streams to hardware.** This takes over one Gen II RGBW controller, not an entire group. Stop other streamers first: even a login can disturb another session. Use a trusted LAN; the controller protocol uses plaintext HTTP and UDP. Supply a private JSON file outside Git with `ip` (private IPv4), `uid` (device UUID), `code` (product code), `fw` (firmware string), `count` (LED count) and `playlist` (onboard playlist UUID). No credentials in the file. Preview offline first.
 
 ```sh
 ./target/release/meowlights serve examples/show.json --map tree.json --device device.json --duration 18
 ```
 
-Requires the pinned playlist mode, matching profile, firmware and two matching ordered layout reads. After the first acknowledged HTTP frame, UDP v3 carries the stream. A separate monitor checks mode every 500 ms. A manual mode change ends playback. On Ctrl+C or normal stop, the player attempts to restore the previous playlist entry if still in RT. It cannot restore exact track time, detect another RT sender, guarantee UDP delivery or recover from a crash or network loss. An unacknowledged mode change requires manual verification. Tested on a loopback emulator; not yet verified on physical controllers. No permanent movie upload.
+Requires the pinned playlist mode, matching profile, firmware and two matching ordered layout reads. After the first acknowledged HTTP frame, UDP v3 carries the stream. A separate monitor checks mode every 500 ms. A manual mode change ends playback. On Ctrl+C or normal stop, the player attempts to restore the previous playlist entry if still in RT. It cannot restore exact track time, detect another RT sender, guarantee UDP delivery or recover from a crash or network loss. An unacknowledged mode change requires manual verification. Tested on a loopback emulator; not yet verified on physical controllers. Streaming does not save movies.
 
 ## Bring your own map
 
@@ -115,6 +115,46 @@ Use a saved Twinkly-style JSON object: `source` is `2d` or `3d`, `synthesized` i
 
 `--json` returns one object on stdout. Errors return a nonzero exit code and `ok: false`; help and version are plain text. Review `check_loop: true` before sharing: the effect may be static, the end may not match the start, or the boundary change may be unusually large. This is a heuristic, not visual certification.
 
+## Onboard movies without a server (experimental)
+
+The controller plays **recorded frames**, not Lua or WASM. Use an `export` folder, or `show --export` to bake a whole show including its spatial transitions into one movie. Use the exact same saved map file for export and planning. [Example collection](examples/library.json):
+
+```json
+{
+  "uploads": [{"name": "Fireflies", "folder": "fireflies"}],
+  "playlist": [{"upload": "Fireflies", "duration": 30}]
+}
+```
+
+`folder` is relative to the collection file. Upload names are unique, printable ASCII, at most 32 bytes. Durations are whole seconds. A 10-second movie can run for 30 seconds without storing three copies. To reference an existing, verified movie use `{"existing":"MOVIE-UUID","duration":30}`. Omit `playlist` to leave the current list alone. Omit `uploads` for a playlist-only change. The supplied list is the **entire new order**, not an extension. Playlist identity, name and fades stay intact.
+
+**Offline estimate.** If you have a saved snapshot (`fw`, `mode`, `max_movies`, `inventory` from `movies` and `playlist`), run:
+
+```sh
+./target/release/meowlights export effects/fireflies.lua --map tree.json -o fireflies
+cp examples/library.json library.json
+./target/release/meowlights library plan library.json --map tree.json --snapshot before.json
+```
+
+Without a snapshot, run the first two commands only. Review `budget.fits`, free slots and frames. Four extra frames per upload are an estimate, not guaranteed capacity. The planner checks the exact map and WRGB hashes, length and format. The total payload limit is 64 MiB. Never upload an old export after remapping.
+
+**Online plan.** Only for TWS600SPP1 (600) and TWW400SPP (400), RGBW firmware 2.11.0, in `playlist` or `effect` mode with a pinned onboard playlist. Tested against an emulator, not physical hardware. Use the private profile described above. Stop other writers and streamers, including the phone app: login can interrupt their sessions. An exclusive `~/.meowlights/` lock covers only cooperating processes under the same user on this host.
+
+```sh
+./target/release/meowlights --json library plan library.json --map tree.json --device device.json
+```
+
+This logs in and reads the device, but does not write movies, playback mode or the playlist. Check the uploads and **both** playlist versions. Only a fitting plan with changes yields `approval`. Set `APPROVAL` to that value after review. The ticket is local, single-use, valid for 10 minutes and invalidated by a new online plan or stream. `apply` rereads the device; changed inputs or state require a new plan.
+
+**Persistent write.** The example below replaces the playlist. Omit `--replace-playlist` when the list is unchanged. Use a fresh backup filename.
+
+```sh
+./target/release/meowlights library apply library.json --map tree.json --device device.json \
+  --confirm "$APPROVAL" --backup original.json --replace-playlist
+```
+
+The backup contains inventory and playlist metadata, **not movie bytes**. The client never clears the library. It appends each movie once, checks metadata and capacity, then writes the playlist last. If any step fails, earlier uploads may remain. A lost acknowledgment can mean a partial or complete write: inspect the controller before retrying. Do not treat a listed UUID as proof that the frames arrived. No automatic rollback or power/mode change; select the onboard playlist separately to verify playback. Keep snapshots, approvals, exports and device files private.
+
 ## Development and limits
 
 `crates/core` normalizes coordinates and runs both backends. `crates/cli` projects wire bytes, encodes video and exports files. The [CI workflow](.github/workflows/ci.yml) tests Linux, macOS and Windows; Linux also runs the MP4 smoke test. Build the sample modules and transitions above first. Then run with Python 3.10+ and FFmpeg:
@@ -127,6 +167,7 @@ cargo build --locked --release
 python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
+python3 tests/library.py target/release/meowlights
 ```
 
 Single-effect commands: Defaults: 10 s, 30 fps, seed 42. `--seconds` and `--fps` each accept 1–60; hardware limits vary. Maximum 4,096 addresses and 64 MiB raw output. Lua accepts text up to 256 KiB with an 8 MiB VM limit and a 2 million instruction hook for initialization and each full frame. WASM runs in wasmi without host imports, with 8 MiB linear memory and a fuel budget. These are resource limits, not security isolation. Use trusted effects. See [third-party notices](NOTICE.md).
