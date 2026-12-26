@@ -27,7 +27,7 @@ Open `winter.jpg` to see eight moments from the show. For a 12-second video, ins
 ./meowlights project examples/winter.meow.json --preview winter.mp4
 ```
 
-Windows: use `.\meowlights.exe`. Prefer source? [Build the CLI](docs/development.md). For a private playback server, see [Docker and pairing](docs/server.md).
+Windows: use `.\meowlights.exe`. Prefer source? [Build the CLI](docs/development.md). [Run a private server](docs/server.md) for one device or synchronize several with [Relay](examples/rig.json).
 
 ## Make it yours
 

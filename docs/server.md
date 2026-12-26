@@ -29,7 +29,7 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
 - `operator` also gets `play_project` and `stop_player`. The server pre-renders trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup (repeatable, up to 32 cycles / 128 MiB). Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
 
-**Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the [transport limitations](playback.md). Ctrl+C attempts restoration; check the controller on failure.
+**Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. In single-player mode `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the [transport limitations](playback.md). Ctrl+C attempts restoration; check the controller on failure.
 
 **Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
 
@@ -50,12 +50,34 @@ Home Assistant can invalidate the session as it turns the lights on. After a sin
 
 If the original playlist selection cannot be restored, `state: failed` and `meowlights_failed 1` remain visible while waiting, even if the mode reads `playlist`. Check the selection manually. The server does not retry the write and exits with an error on shutdown unless a new session takes over or confirms restoration.
 
+## Multiple devices, one library
+
+Stop the single player first. Reuse the state and profile above. [Relay](../examples/rig.json) runs without hardware: a gold ribbon crosses a synthetic curtain and spirals up the virtual fir. Both tracks are 12 seconds. To preview, use `show examples/relay-curtain.json --map examples/relay-grid.json --preview curtain.mp4` and `show examples/relay-fir.json --preview fir.mp4`.
+
+```sh
+./meowlights server run --state .meowlights-server --rig examples/rig.json --fps 30
+```
+
+The first two commands below work with any role. The last two require an **operator** profile. Substitute `approved[].revision`, `instance` and then the running `session` from the chosen output. To try the handoff, start `curtain` with its own values, then start `fir` while the curtain plays. Stop each separately.
+
+```sh
+./meowlights remote --profile home.meow-profile status
+./meowlights remote --profile home.meow-profile --target fir status
+./meowlights remote --profile home.meow-profile --target fir play REV --instance INSTANCE
+./meowlights remote --profile home.meow-profile --target fir stop SESSION
+```
+
+- `--rig` replaces the single-output flags. Trust this local JSON like a startup script, not a shared project. Relative paths resolve from its directory. Set `version: 1` and 1–32 `targets` with distinct `id` values matching `[a-z][a-z0-9_-]{0,31}`. Each has optional `map` (default: virtual fir), `allow` (project paths) and `allow_show` (score paths). The approval budget and `--fps` are server-wide.
+- Omit `sync` for independent playback. Use the same `sync` name (same syntax as IDs) on two or more outputs with exactly one approved cycle each and the same duration. The first active track starts a shared clock; late arrivals join in phase. The last exit resets it. This aligns frame selection, not network delivery. Starting one track **never** starts its peers.
+- **Real lights:** a `device` pin path requires the actual saved map and approval. Never reuse a controller or its endpoints. `follow_playlist: true` enables the policy above for that output alone. Check `live`, not `target.simulated`: a supplied map does not enable hardware.
+- Roles cover **all** outputs. The library is shared; approvals, sessions and instance IDs are not. In one connected MCP process call `list_targets`, then pass `target` for layout, rendering and control. `player_status` without a target lists all players. Prometheus adds a `target` label to player metrics; library size and snapshot time remain global.
+
 ## Docker · Linux x86_64
 
 The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. Host networking lets the server bind the exact private IP in its certificate. This example binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. If registry access is unavailable, load the release’s `docker-linux-x86_64.tar.gz` with `docker load -i FILE` and use `image=meowlights:ci` instead.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.7.1
+image=ghcr.io/khmm12/meowlights:0.8.0
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \

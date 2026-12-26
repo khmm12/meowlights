@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "targets": [
+    {"id": "fir", "sync": "relay", "allow_show": ["relay-fir.json"]},
+    {"id": "curtain", "sync": "relay", "map": "relay-grid.json", "allow_show": ["relay-curtain.json"]}
+  ]
+}

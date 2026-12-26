@@ -28,7 +28,7 @@ Start with [Winter](../examples/winter.meow.json). The first command renders a 1
 
 Try: *Open revision …, give the gold wave a longer tail, and show me the loop before and after.* Provide [effect design](../skills/effect-designer/SKILL.md), [composition](../skills/show-composer/SKILL.md) and [visual review](../skills/visual-review/SKILL.md) as needed. Only give tools to trusted agents; code and tool output may reach the model provider.
 
-1. `list_targets` / `inspect_layout` describe the pinned map. Use `list_effects` and `read_effect` with a revision to resume work.
+1. `list_targets` / `inspect_layout` describe the pinned map. On a [multi-device server](server.md), pass the chosen `target` ID to layout, validation, effect saving, analysis, preview and playback tools. Use `list_effects` and `read_effect` with a revision to resume work.
 2. `validate_effect` checks one sample. `save_effect` takes `name`, `source` and an optional parent `revision`. Omit the parent only for a new project. Use the new digest for the next edit; saving never updates a mutable “latest”.
 3. `analyze_effect` measures motion, wrap and coverage. `preview_effect` returns these plus an eight-frame JPEG. `save_playlist` takes a revision and a `playlist` object. `preview_playlist` actually runs the full cycle; add `video:true` for an MP4 **on the runner**. Files are not automatically uploaded to chat.
 

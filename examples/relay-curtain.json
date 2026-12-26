@@ -1,0 +1,4 @@
+{
+  "fade_ms": 0,
+  "scenes": [{"file": "../effects/relay-curtain.lua", "seconds": 12, "seed": 42}]
+}

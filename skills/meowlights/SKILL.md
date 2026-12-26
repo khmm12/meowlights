@@ -1,7 +1,7 @@
 ---
 name: meowlights
 description: Use for MeowLights effects. Build, preview and export.
-version: 0.7.1
+version: 0.8.0
 ---
 # MeowLights • offline effect author
 
@@ -18,7 +18,7 @@ If MeowLights MCP tools are available, no shell is needed. Use them serially. In
 CLI alternative: copy `examples/winter.meow.json` to a new file, set `effects` to name → Lua text, then set `playlist`. `./meowlights --json project FILE --sheet NEW.jpg --preview NEW.mp4` uses the same engine. Use `--effect NAME --seconds N --seed S` for one effect. `--import-into DIR` instead of render flags gives a revision to a matching MCP workspace.
 
 ## Connected Mode (optional, 0.5+)
-Use only a preconfigured project-scoped profile. Do not read credentials or change server policy. If `player_status` is absent, stay offline. Check target and instance before work. Reconnect after a server/map change. `list_projects` → `pull_project` copies immutable source to the local workspace; review it before rendering. Keep edits local by default. Only on explicit permission use `push_project` and verify the exact digest via `list_projects`. It publishes every asset to all readers; it neither approves nor plays anything.
+Use only a preconfigured project-scoped profile. Do not read credentials or change server policy. If `player_status` is absent, stay offline. Call `list_targets` first. On a rig pass the chosen `target` ID to every map-dependent tool and control call. Never guess a default. Verify each target’s instance independently; the project library is shared, but approvals are not. Reconnect after a server/map change. `list_projects` → `pull_project` copies immutable source to the local workspace; review it before rendering. Keep edits local by default. Only on explicit permission use `push_project` and verify the exact digest via `list_projects`. It publishes every asset to all readers; it neither approves nor plays anything.
 
 Playback is a separate operator task, not part of authoring. Only on explicit request check `player_status` for target, `live`, idle state, instance and approved revision. Match the preview's fps and `wire_sha256` to the approved render. If `following` is true, the server owns automatic playback; do not request a start. Otherwise use `play_project` with that instance and revision; verify matching session, `playing` and increasing frames. Never blindly retry. On an explicit stop request use `stop_player` with the current session ID and verify `idle`. Report `failed` rather than claiming restoration. Disconnecting does not stop playback.
 

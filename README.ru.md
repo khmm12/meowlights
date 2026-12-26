@@ -27,7 +27,7 @@
 ./meowlights project examples/winter.meow.json --preview winter.mp4
 ```
 
-На Windows используй `.\meowlights.exe`. Можно [собрать CLI из исходников](docs/development.ru.md) или [запустить приватный сервер в Docker](docs/server.ru.md).
+На Windows используй `.\meowlights.exe`. Можно [собрать CLI из исходников](docs/development.ru.md) или [запустить приватный сервер](docs/server.ru.md) для одной гирлянды или синхронизировать несколько, как в [«Эстафете»](examples/rig.json).
 
 ## Что попробовать дальше
 

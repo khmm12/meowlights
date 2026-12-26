@@ -115,7 +115,12 @@ def smoke(folder, command):
         != f"meowlights {VERSION}"
     ):
         raise ValueError("unexpected version")
-    for args in [("project", "examples/winter.meow.json"), ("show", "examples/show.json")]:
+    for args in [
+        ("project", "examples/winter.meow.json"),
+        ("show", "examples/show.json"),
+        ("show", "examples/relay-fir.json"),
+        ("show", "examples/relay-curtain.json", "--map", "examples/relay-grid.json"),
+    ]:
         sp.run([*command, "--json", *args], cwd=folder, check=True, timeout=90)
 
 
