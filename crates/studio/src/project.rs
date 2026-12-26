@@ -170,6 +170,14 @@ pub struct Workspace {
     root: PathBuf,
     pub target: Target,
 }
+// Do not rely on last-close semantics: another thread may be spawning a
+// subprocess and still hold a duplicate when the next job starts.
+struct WriterGuard(fs::File);
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 impl Workspace {
     pub fn open(root: &Path, target: Target) -> Result<Self> {
         fs::create_dir_all(root)?;
@@ -210,14 +218,14 @@ impl Workspace {
     }
     // Refuse rather than evict a user's work. Count managed entries only;
     // do not follow links or walk unrelated folders in the workspace.
-    fn lock(&self) -> Result<fs::File> {
+    fn lock(&self) -> Result<WriterGuard> {
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.root.join(".studio.lock"))?;
         file.try_lock().context("workspace busy; retry serially")?;
-        Ok(file)
+        Ok(WriterGuard(file))
     }
     fn check_capacity(&self, extra: u64, additional: usize) -> Result<()> {
         let mut bytes = extra;
@@ -316,6 +324,16 @@ mod tests {
         assert_eq!(first, w.store(&p).unwrap());
         assert!(w.check_capacity(512 << 20, 1).is_err());
         assert!(w.check_capacity(0, 1024).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn release_is_independent_of_other_file_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Workspace::open(dir.path(), Target::open(None).unwrap()).unwrap();
+        let guard = w.lock().unwrap();
+        let _other = guard.0.try_clone().unwrap();
+        drop(guard);
+        assert!(w.lock().is_ok());
     }
     #[test]
     fn reject_long_video_before_sampling() {
