@@ -67,6 +67,57 @@ impl Sender<'_> {
         Ok(())
     }
 }
+/// Exclusive local owner. Acquisition is local only; keep the lease while idle,
+/// too, since even a second login can invalidate a running sender's token.
+pub struct Controller {
+    _lease: lease::Lease,
+    pin: Target,
+    token: AtomicU64,
+}
+impl Controller {
+    pub fn acquire(config: &[u8], map: &Layout) -> Result<Self> {
+        let pin = Target::parse(config, map.leds())?;
+        let mut lease = lease::Lease::acquire(&pin)?;
+        lease.clear()?;
+        Ok(Self {
+            _lease: lease,
+            pin,
+            token: AtomicU64::new(0),
+        })
+    }
+    pub fn connect(&mut self) -> Connection<'_> {
+        Connection(Control::new(&self.pin, &self.token))
+    }
+}
+
+/// The same authenticated control channel polls, takes over and monitors RT.
+pub struct Connection<'a>(Control<'a>);
+
+/// Expected interruptions for a supervisor. One-shot streams still report them.
+#[derive(Debug)]
+pub enum Yield {
+    Override(String),
+    Cancelled,
+}
+impl std::fmt::Display for Yield {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Override(_) => "controller override; yielded to external control",
+            Self::Cancelled => "cancelled before playback",
+        })
+    }
+}
+impl std::error::Error for Yield {}
+
+/// A mode poll cannot establish whether the original selection was restored.
+#[derive(Debug)]
+pub struct ReleaseFailed;
+impl std::fmt::Display for ReleaseFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not confirm release")
+    }
+}
+
 /// A verified first frame precedes the playback clock. Control I/O stays on its own thread.
 pub fn stream<T>(
     config: &[u8],
@@ -75,80 +126,116 @@ pub fn stream<T>(
     stop: &AtomicBool,
     pump: impl FnOnce(&Sender<'_>) -> Result<T>,
 ) -> Result<T> {
-    let pin = Target::parse(config, map.leds())?;
-    let mut lease = lease::Lease::acquire(&pin)?;
-    lease.clear()?;
-    ensure!(first.len() == pin.count * 4, "wrong initial frame size");
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.connect((pin.ip, pin.udp_port.unwrap_or(7777)))?;
-    socket.set_write_timeout(Some(Duration::from_millis(200)))?;
-    let token = AtomicU64::new(0);
-    let mut control = Control::new(&pin, &token);
-    let prior = control.preflight(map)?;
-    ensure!(!stop.load(Ordering::Relaxed), "cancelled before takeover");
-    let sender = Sender {
-        socket,
-        token: &token,
-        stride: first.len(),
-    };
-    let mut manual = false;
-    // A rejected acquisition is not a lease on some other sender's RT mode.
-    control
-        .set("rt")
-        .map_err(|e| e.context("RT takeover not acknowledged; check controller mode"))?;
-    let result = (|| {
-        control.require("rt")?;
-        control.first(first)?;
-        control.require("rt")?;
-        eprintln!("rt verified; first frame acknowledged");
-        let done = AtomicBool::new(false);
-        thread::scope(|inner| {
-            let watcher = inner.spawn(|| -> Result<()> {
-                while !done.load(Ordering::Acquire) {
-                    thread::park_timeout(Duration::from_millis(500));
-                    if done.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match control.mode() {
-                        Ok(m) if m == "rt" => (),
-                        Ok(_) => {
-                            manual = true;
-                            stop.store(true, Ordering::Release);
-                            anyhow::bail!("controller override; released without writes")
-                        }
-                        Err(e) => {
-                            stop.store(true, Ordering::Release);
-                            return Err(e.context("monitor failed"));
-                        }
-                    }
-                }
-                Ok(())
-            });
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump(&sender)))
-                .map_err(|_| anyhow::anyhow!("playback panicked"))
-                .and_then(|v| v);
-            done.store(true, Ordering::Release);
-            watcher.thread().unpark();
-            let monitor = watcher
-                .join()
-                .map_err(|_| anyhow::anyhow!("control monitor failed"))
-                .and_then(|v| v);
-            combine(result, monitor)
-        })
-    })();
-    if !manual {
-        if let Err(release) = control.release(&prior) {
-            match result {
-                Err(e) => return Err(e.context(format!("could not confirm release: {release:#}"))),
-                Ok(_) => return Err(release.context("could not confirm release")),
+    Controller::acquire(config, map)?
+        .connect()
+        .stream(map, first, stop, pump)
+}
+
+impl Connection<'_> {
+    pub fn mode(&mut self) -> Result<String> {
+        self.0.poll_mode()
+    }
+
+    pub fn stream<T>(
+        &mut self,
+        map: &Layout,
+        first: &[u8],
+        stop: &AtomicBool,
+        pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let control = &mut self.0;
+        let pin = control.target;
+        ensure!(first.len() == pin.count * 4, "wrong initial frame size");
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.connect((pin.ip, pin.udp_port.unwrap_or(7777)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(200)))?;
+        let sender = Sender {
+            socket,
+            token: control.token,
+            stride: first.len(),
+        };
+        let prior = control.preflight(map, stop)?;
+        // A rejected acquisition is not a lease on some other sender's RT mode.
+        control
+            .set("rt")
+            .map_err(|e| e.context("RT takeover not acknowledged; check controller mode"))?;
+        let result = (|| {
+            control.require("rt")?;
+            if stop.load(Ordering::Acquire) {
+                return Err(Yield::Cancelled.into());
             }
+            control.first(first)?;
+            control.require("rt")?;
+            eprintln!("rt verified; first frame acknowledged");
+            let done = AtomicBool::new(false);
+            thread::scope(|inner| {
+                let watcher = thread::Builder::new()
+                    .name("meowlights-monitor".into())
+                    .spawn_scoped(inner, || -> Result<()> {
+                        while !done.load(Ordering::Acquire) {
+                            thread::park_timeout(Duration::from_millis(500));
+                            if done.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(e) = control.require("rt") {
+                                stop.store(true, Ordering::Release);
+                                return Err(e.context("monitor failed"));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump(&sender)))
+                        .map_err(|_| anyhow::anyhow!("playback panicked"))
+                        .and_then(|v| v);
+                done.store(true, Ordering::Release);
+                watcher.thread().unpark();
+                let monitor = watcher
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("control monitor failed"))
+                    .and_then(|v| v);
+                combine(result, monitor)
+            })
+        })();
+        // Once we observe another mode we never reacquire it, even if it flips
+        // back to RT before the worker has finished shutting down.
+        if matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<Yield>()),
+            Some(Yield::Override(_))
+        ) {
+            return result;
+        }
+        if let Err(release) = control.release(&prior) {
+            // A concurrent mode change can also reject the first frame or a
+            // UDP packet. Preserve that observation (especially OFF) for the gate.
+            if release.is::<Yield>() {
+                return Err(release);
+            }
+            let error = match result {
+                Err(e) if !e.is::<Yield>() => release.context(format!("playback: {e:#}")),
+                _ => release,
+            };
+            return Err(error.context(ReleaseFailed));
         }
         eprintln!("playlist selection restored");
+        result
     }
-    result
 }
 fn combine<T>(result: Result<T>, monitor: Result<()>) -> Result<T> {
+    // Only the controller can report a mode change. A callback can return
+    // any error (even a nested Yield), but cannot waive our release duty.
+    let result = result.map_err(|e| {
+        if e.is::<Yield>() {
+            anyhow::anyhow!("playback callback: {e:#}")
+        } else {
+            e
+        }
+    });
     match (result, monitor) {
+        (_, Err(e)) if e.is::<Yield>() => Err(e),
         (Err(play), Err(status)) => Err(play.context(format!("monitor: {status:#}"))),
         (_, Err(e)) => Err(e),
         (r, _) => r,
@@ -157,6 +244,24 @@ fn combine<T>(result: Result<T>, monitor: Result<()>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_cannot_impersonate_a_controller_override() {
+        for monitor in [Ok(()), Err(anyhow::anyhow!("poll"))] {
+            let pump = anyhow::Error::new(Yield::Override("off".into())).context("callback");
+            let err = combine::<()>(Err(pump), monitor).unwrap_err();
+            assert!(!err.is::<Yield>());
+            assert!(format!("{err:#}").contains("callback"));
+        }
+    }
+
+    #[test]
+    fn observed_override_survives_context_and_simultaneous_send_error() {
+        let override_error =
+            anyhow::Error::new(Yield::Override("off".into())).context("monitor failed");
+        let error = combine::<()>(Err(anyhow::anyhow!("udp")), Err(override_error)).unwrap_err();
+        assert!(matches!(error.downcast::<Yield>(), Ok(Yield::Override(mode)) if mode == "off"));
+    }
+
     #[test]
     fn dual_failure_keeps_both_causes() {
         let error =

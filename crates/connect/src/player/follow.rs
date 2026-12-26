@@ -1,0 +1,365 @@
+//! One long-lived controller owner. The server sees only a short-lived snapshot
+//! lock; polling, preflight, the playback clock and release run outside it.
+use super::{Counters, Deck, Playback, Player};
+use anyhow::{Context, Result, ensure};
+use meowlights_twinkly::{Controller, ReleaseFailed, Yield};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::Ordering::{Relaxed, Release},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Gate {
+    armed: bool,
+    rising: Option<Instant>,
+    playlist: Option<Instant>,
+}
+impl Gate {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn observe(&mut self, mode: &str, now: Instant) -> bool {
+        if mode == "off" {
+            self.reset();
+            self.armed = true;
+            return false;
+        }
+        if !self.armed {
+            return false;
+        }
+        // Automation can briefly restore a color before selecting the playlist.
+        let rising = *self.rising.get_or_insert(now);
+        if mode == "rt" || now.duration_since(rising) > Duration::from_secs(15) {
+            self.reset();
+            return false;
+        }
+        if mode != "playlist" {
+            self.playlist = None;
+            return false;
+        }
+        if now.duration_since(*self.playlist.get_or_insert(now)) < Duration::from_secs(3) {
+            return false;
+        }
+        self.reset(); // Consume the edge before preflight, even if it fails.
+        true
+    }
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    mode: Option<String>,
+    active: Option<Arc<Playback>>,
+    release_error: Option<anyhow::Error>,
+}
+impl State {
+    fn status(&self) -> Value {
+        let mut status = match &self.active {
+            Some(p) => p.status(),
+            None if self.release_error.is_some() => json!({"ok":true,"state":"failed"}),
+            None => json!({"ok":true,"state":"idle"}),
+        };
+        status["following"] = json!(true);
+        if status["state"] == "playing" {
+            status["controller_mode"] = json!("rt");
+        } else if let Some(mode) = &self.mode {
+            status["controller_mode"] = json!(mode);
+        }
+        status
+    }
+    fn stop(&self, id: &str) -> Result<Value> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|p| p.id == id)
+            .context("stale session")?;
+        active.stop.store(true, Release);
+        Ok(self.status())
+    }
+}
+
+pub(super) struct Follower {
+    state: Arc<Mutex<State>>,
+    worker: JoinHandle<Result<()>>,
+}
+impl Player {
+    pub(crate) fn follow(&mut self, deck: Arc<Deck>, revision: String) -> Result<()> {
+        ensure!(
+            !self.closed && self.active.is_none() && self.following.is_none(),
+            "busy or closed player"
+        );
+        ensure!(
+            deck.approved.len() == 1 && deck.approved.contains_key(&revision),
+            "expected one approved show"
+        );
+        let mut controller = Controller::acquire(
+            deck.device.as_deref().context("missing device")?,
+            &deck.library.target.map,
+        )?;
+        let state = Arc::new(Mutex::new(State::default()));
+        let worker = {
+            let state = state.clone();
+            let totals = self.totals.clone();
+            thread::Builder::new()
+                .name("meowlights-follow".into())
+                .spawn(move || watch(&mut controller, &deck, &revision, &totals, &state))
+                .context("start playlist follower")?
+        };
+        self.following = Some(Follower { state, worker });
+        Ok(())
+    }
+}
+impl Follower {
+    pub(super) fn status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        if !state.closed && self.worker.is_finished() {
+            return json!({"ok":true,"state":"failed","following":false});
+        }
+        state.status()
+    }
+    pub(super) fn stop(&self, id: &str) -> Result<Value> {
+        self.state.lock().unwrap().stop(id)
+    }
+    pub(super) fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        if let Some(p) = &state.active {
+            p.stop.store(true, Release);
+        }
+        self.worker.thread().unpark();
+    }
+    pub(super) fn close(self) -> Result<()> {
+        self.shutdown();
+        self.worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("follower panicked"))?
+    }
+}
+
+fn watch(
+    controller: &mut Controller,
+    deck: &Deck,
+    revision: &str,
+    totals: &Counters,
+    state: &Mutex<State>,
+) -> Result<()> {
+    let mut connection = controller.connect();
+    let mut gate = Gate::default();
+    let mut offline = false;
+    let mut failure = None;
+    while !state.lock().unwrap().closed {
+        let mode = match connection.mode() {
+            Ok(m) => m,
+            Err(e) => {
+                gate.reset();
+                state.lock().unwrap().mode = None;
+                if !offline {
+                    eprintln!("waiting for controller: {e:#}");
+                }
+                offline = true;
+                thread::park_timeout(Duration::from_secs(1));
+                continue;
+            }
+        };
+        offline = false;
+        if mode != "rt" {
+            failure = None;
+        }
+        if !gate.observe(&mode, Instant::now()) {
+            state.lock().unwrap().mode = Some(mode);
+            thread::park_timeout(Duration::from_millis(500));
+            continue;
+        }
+        let playback = Playback::new(revision.to_owned())?;
+        {
+            let mut s = state.lock().unwrap();
+            if s.closed {
+                break;
+            }
+            s.mode = None;
+            s.active = Some(playback.clone());
+        }
+        totals.sessions.fetch_add(1, Relaxed);
+        let result = playback.play(deck, totals, Some(&mut connection));
+        if let Err(e) = &result
+            && !e.is::<Yield>()
+        {
+            totals.failures.fetch_add(1, Relaxed);
+            eprintln!("automatic playback failed: {e:#}");
+        }
+        let mut s = state.lock().unwrap();
+        s.active = None;
+        // A later poll can confirm the mode, not the playlist selection. Only
+        // a verified release or a new, running session supersedes that error.
+        if result.is_ok() || playback.frames.load(Relaxed) > 0 {
+            s.release_error = None;
+        }
+        s.mode = match result {
+            Ok(()) => Some("playlist".to_owned()),
+            Err(e) => match e.downcast::<Yield>() {
+                Ok(Yield::Override(mode)) => {
+                    gate.observe(&mode, Instant::now());
+                    Some(mode)
+                }
+                Ok(Yield::Cancelled) => None,
+                Err(e) => {
+                    if e.is::<ReleaseFailed>() {
+                        s.release_error = Some(e);
+                    } else {
+                        failure = Some(e);
+                    }
+                    None
+                }
+            },
+        };
+    }
+    // Never retry a write after losing contact. Surface unresolved errors on close.
+    state
+        .lock()
+        .unwrap()
+        .release_error
+        .take()
+        .or(failure)
+        .map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_is_nonblocking_and_scoped_to_the_published_session() {
+        let playback = Playback::new("approved".into()).unwrap();
+        let mut state = State {
+            active: Some(playback.clone()),
+            ..Default::default()
+        };
+        assert_eq!(state.status()["state"], "starting");
+        playback.frames.store(42, Relaxed);
+        let status = state.status();
+        assert_eq!(status["controller_mode"], "rt");
+        assert_eq!(status["revision"], "approved");
+        assert_eq!(status["frames"], 42);
+        assert!(state.stop("stale").is_err());
+        assert!(!playback.stop.load(Relaxed));
+        assert_eq!(state.stop(&playback.id).unwrap()["state"], "stopping");
+        assert!(playback.stop.load(Relaxed));
+        assert!(!state.closed);
+        state.active = None;
+        assert!(state.stop(&playback.id).is_err());
+        assert_eq!(
+            state.status(),
+            json!({"ok":true, "state":"idle", "following":true})
+        );
+    }
+
+    #[test]
+    fn shutdown_cancels_playback_and_joins_the_owner() {
+        let playback = Playback::new("approved".into()).unwrap();
+        let state = Arc::new(Mutex::new(State {
+            active: Some(playback.clone()),
+            ..Default::default()
+        }));
+        let worker = thread::spawn(move || {
+            while !playback.stop.load(Relaxed) {
+                thread::park_timeout(Duration::from_secs(1));
+            }
+            Ok(())
+        });
+        let mut player = Player {
+            following: Some(Follower {
+                state: state.clone(),
+                worker,
+            }),
+            active: None,
+            totals: Arc::default(),
+            ..Default::default()
+        };
+        player.monitor(std::path::Path::new(""), true);
+        assert!(state.lock().unwrap().closed);
+        player.close().unwrap();
+        assert!(player.following.is_none());
+        player.close().unwrap();
+    }
+
+    fn triggers(samples: &[(u64, &str)]) -> Vec<u64> {
+        let mut gate = Gate::default();
+        let epoch = Instant::now();
+        samples
+            .iter()
+            .filter_map(|&(secs, mode)| {
+                gate.observe(mode, epoch + Duration::from_secs(secs))
+                    .then_some(secs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn boot_playlist_and_manual_rt_never_arm() {
+        assert!(
+            triggers(&[
+                (0, "playlist"),
+                (4, "playlist"),
+                (5, "off"),
+                (6, "rt"),
+                (7, "playlist"),
+                (11, "playlist")
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn needs_a_stable_edge_each_time() {
+        assert_eq!(
+            triggers(&[
+                (0, "off"),
+                (12, "off"),
+                (24, "color"),
+                (25, "playlist"),
+                (27, "playlist"),
+                (28, "color"),
+                (29, "playlist"),
+                (32, "playlist"),
+                (35, "playlist"),
+                (40, "off"),
+                (41, "playlist"),
+                (44, "playlist")
+            ]),
+            [32, 44]
+        );
+    }
+
+    #[test]
+    fn grace_starts_at_first_non_off_not_first_playlist() {
+        assert_eq!(
+            triggers(&[
+                (0, "off"),
+                (1, "color"),
+                (14, "playlist"),
+                (17, "playlist"),
+                (18, "off"),
+                (19, "color"),
+                (31, "playlist"),
+                (34, "playlist")
+            ]),
+            [34]
+        );
+    }
+
+    #[test]
+    fn broken_observation_discards_off_and_stability() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        assert!(!gate.observe("off", now));
+        assert!(!gate.observe("playlist", now));
+        gate.reset();
+        assert!(!gate.observe("playlist", now + Duration::from_secs(3)));
+        assert!(!gate.observe("playlist", now + Duration::from_secs(6)));
+    }
+}

@@ -3,7 +3,7 @@ use super::{
     player::{Deck, Player},
     provider,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     body::to_bytes,
@@ -31,6 +31,8 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod metrics;
+#[cfg(test)]
+mod tests;
 
 pub struct Settings {
     pub metrics_dir: Option<PathBuf>,
@@ -39,6 +41,8 @@ pub struct Settings {
     pub map: Option<PathBuf>,
     pub device: Option<PathBuf>,
     pub allow: Vec<PathBuf>,
+    pub allow_show: Vec<PathBuf>,
+    pub follow_playlist: bool,
     pub fps: u32,
 }
 struct Service {
@@ -62,8 +66,16 @@ impl Service {
             map,
             device,
             allow,
+            allow_show,
+            follow_playlist,
             fps,
         } = settings;
+        ensure!(
+            !follow_playlist || (device.is_some() && allow.is_empty() && allow_show.len() == 1),
+            "--follow-playlist requires a device, exactly one --allow-show and no --allow"
+        );
+        let count = allow.len() + allow_show.len();
+        ensure!(count <= 32, "approved show limit: 32 cycles / 128 MiB");
         let bytes = match map {
             Some(p) => bounded(&p)?,
             None => DEMO.to_vec(),
@@ -71,24 +83,33 @@ impl Service {
         let geometry = Layout::geometry_only(&bytes)?;
         let simulated = bytes == DEMO;
         ensure!(
-            device.is_none() || (!simulated && !allow.is_empty()),
+            device.is_none() || (!simulated && count > 0),
             "device requires a saved map and at least one approved show"
         );
         let target = Target::from_capture(&geometry, simulated)?;
         let library = Workspace::open(&state.join("library"), target)?;
         let mut approved = BTreeMap::new();
         let mut budget = 128 << 20;
-        for file in allow {
-            let project = Project::parse(&bounded(&file)?)?;
-            let render = project.render(&library.target, fps, None)?;
+        // File paths come exclusively from the local command line. In particular,
+        // never retry a malformed portable project as a filesystem score.
+        let projects = allow
+            .iter()
+            .map(|file| Project::parse(&bounded(file)?)?.render(&library.target, fps, None));
+        let shows = allow_show
+            .iter()
+            .map(|file| library.target.local_show(file, fps));
+        for render in projects.chain(shows) {
+            let render = render?;
             ensure!(
-                render.data.len() <= budget && approved.len() < 32,
+                render.data.len() <= budget,
                 "approved show limit: 32 cycles / 128 MiB"
             );
             budget -= render.data.len();
             // Approval is not publication. Only an explicit push stores source.
-            let revision = meowlights_studio::digest(&project.canonical()?);
-            approved.insert(revision, render);
+            let revision = render.info["revision"]
+                .as_str()
+                .context("missing revision")?;
+            approved.insert(revision.to_owned(), render);
         }
         let device = device.as_deref().map(bounded).transpose()?;
         let deck = Arc::new(Deck {
@@ -271,6 +292,7 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
     let key = bounded(&settings.state.join("key.der"))?;
     let cert = B64.decode(e.certificate)?;
     let socket = TcpListener::bind(e.listen)?;
+    let follow = settings.follow_playlist;
     let service = Arc::new(Service::open(settings)?);
     service.write_metrics()?;
     let app = Router::new()
@@ -285,6 +307,15 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
         .build()?
         .block_on(async move {
             let config = RustlsConfig::from_der(vec![cert], key).await?;
+            if follow && !shutdown.load(Ordering::Acquire) {
+                let deck = &service.deck;
+                let revision = deck.approved.keys().next().context("missing local show")?;
+                service
+                    .player
+                    .lock()
+                    .unwrap()
+                    .follow(deck.clone(), revision.clone())?;
+            }
             let handle = Handle::new();
             let mut server = from_tcp_rustls(socket, config)?.handle(handle.clone());
             server

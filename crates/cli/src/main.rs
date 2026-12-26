@@ -281,7 +281,11 @@ fn run(cmd: Action) -> Result<Value> {
                 json!({"ok":true,"abi":1,"transition":transition,"output":out,"wasm_sha256":digest(&code)}),
             )
         }
-        Action::Inspect { map } => Ok(layout(map.as_deref())?.1),
+        Action::Inspect { map } => {
+            let (geometry, mut info) = layout(map.as_deref())?;
+            info["layout"] = json!(meowlights_player::layout_fingerprint(&geometry));
+            Ok(info)
+        }
         Action::Preview(opts) => render(opts, true, None),
         Action::Export {
             options,

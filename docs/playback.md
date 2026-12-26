@@ -26,7 +26,17 @@ done
 - Paths resolve relative to the JSON file. Only load trusted local scores. Each `seconds` includes the incoming `fade_ms`; omitted seed and fade default to zero. A single scene loops without a transition. Both animations advance during every blend, including last → first.
 - Without `transition`, the fade covers the entire installation at once. A [mask](../transitions/helix.rs) returns the arrival time per point in [0,1] via `meowlights::transition!`. `feather` is the fraction of the fade spent blending each light (strictly between 0 and 1). Masks require two or more scenes and a positive fade.
 - The player precomputes the cycle, so Lua GC and WASM execution stay off the frame clock. A worker checks the score and asset contents every 400 ms. It renders a replacement, rechecks its inputs, then crossfades to its start over half a second. A rejected edit leaves playback running. For multi-file updates, stage versioned assets and atomically replace the score last. Restart for a new map, device or frame rate.
-- Limits: 128 scenes, 1 hour, 32 MiB of assets, 64 MiB per rendered cycle. Allow memory for two cycles plus compilation. No raw recording input or Go service supervision. `--json serve` reports the initial hashes, processed frames, missed slots, maximum send gap and reload count on exit.
+- Limits: 128 scenes, 1 hour, 8 MiB per asset (including recordings), 32 MiB of assets in total, 64 MiB per rendered cycle. Allow memory for two cycles plus compilation. `--json serve` reports the initial hashes, processed frames, missed slots, maximum send gap and reload count on exit.
+
+### Reuse a recorded scene
+
+A trusted local score can mix `.wrgb` clips with procedural scenes. Use `./meowlights --json inspect --map tree.json` on the **original** capture. Paste the `layout` fingerprint (not `map_sha256`) in place of `LAYOUT` below. Set `fps` to the clip's recording rate, not the output rate.
+
+```json
+{"scenes":[{"file":"frames/movie.wrgb","seconds":30,"fps":25,"layout":"LAYOUT"}]}
+```
+
+Run `./meowlights --json show show.json --map tree.json --fps 30` before playback. The clip loops inside its dwell; the renderer interpolates between source frames, including across wrap. If you have a reference, compare the complete `wire_sha256` at the same output rate. A headerless recording cannot identify its own map: never relabel it to pass a check. Re-render after remapping. Recordings stay local, outside portable projects and the shared library. For a fixed server snapshot see [local shows](server.md).
 
 ### Optional Twinkly transport (experimental)
 

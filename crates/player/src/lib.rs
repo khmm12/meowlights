@@ -1,8 +1,13 @@
 //! Compile a complete, seekable cycle off the playback thread.
 mod playback;
+mod recording;
+#[cfg(test)]
+mod recording_tests;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, arrival};
 pub use playback::{Stats, play, play_frozen, play_frozen_observed};
+use recording::Recording;
+pub use recording::layout_fingerprint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,9 +62,61 @@ impl Score {
         Ok(())
     }
 }
+
+// Keep the trusted file format separate from the canonical Score schema used
+// for portable projects and MCP. A portable score is a strict subset.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileScore {
+    #[serde(default)]
+    fade_ms: u32,
+    scenes: Vec<FileScene>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileScene {
+    file: PathBuf,
+    seconds: u32,
+    #[serde(default)]
+    seed: u32,
+    transition: Option<Transition>,
+    fps: Option<u32>,
+    layout: Option<String>,
+}
+impl FileScene {
+    fn check_source(&self) -> Result<()> {
+        if self.file.extension().is_some_and(|ext| ext == "wrgb") {
+            ensure!(
+                matches!(self.fps, Some(1..=240))
+                    && self.layout.as_ref().is_some_and(|s| !s.is_empty()),
+                "WRGB recording needs 1..240 fps and a layout fingerprint"
+            );
+        } else {
+            ensure!(
+                self.fps.is_none() && self.layout.is_none(),
+                "fps/layout only apply to WRGB recordings"
+            );
+        }
+        Ok(())
+    }
+}
+
+enum Source<'a> {
+    Effect(Renderer<'a>),
+    Recording(Recording<'a>),
+}
+impl Source<'_> {
+    fn sample(&mut self, ns: u64, seed: u32) -> Result<&[u8]> {
+        match self {
+            Self::Effect(effect) => effect.sample(ns / 1000, seed),
+            Self::Recording(recording) => Ok(recording.sample(ns)),
+        }
+    }
+}
+
 /// The exact bytes hashed are the bytes compiled, even if a file is replaced.
 pub struct Snapshot {
-    score: Score,
+    score: FileScore,
     assets: BTreeMap<PathBuf, Vec<u8>>,
     id: [u8; 32],
 }
@@ -97,7 +154,7 @@ impl Snapshot {
     fn resolve(raw: &[u8], load: impl Fn(&Path, usize) -> Result<Vec<u8>>) -> Result<Self> {
         ensure!(raw.len() <= 256 * 1024, "score budget exceeded");
         let mut hash = Sha256::new();
-        let score: Score = serde_json::from_slice(raw).context("invalid score")?;
+        let score: FileScore = serde_json::from_slice(raw).context("invalid score")?;
         hash.update((raw.len() as u64).to_le_bytes());
         hash.update(raw);
         ensure!(
@@ -107,6 +164,7 @@ impl Snapshot {
         let mut assets = BTreeMap::new();
         let mut budget = 32 << 20;
         for scene in &score.scenes {
+            scene.check_source()?;
             ensure!(
                 (1..=3600).contains(&scene.seconds) && score.fade_ms <= scene.seconds * 1000,
                 "invalid scene length or fade"
@@ -144,7 +202,7 @@ impl Snapshot {
             "expected 1..60 fps and at most 4096 LEDs"
         );
         let scenes = &self.score.scenes;
-        let seconds = self.score.seconds();
+        let seconds: u64 = scenes.iter().map(|s| u64::from(s.seconds)).sum();
         let stride = map.leds() * 4;
         let bytes = seconds * u64::from(fps) * stride as u64;
         ensure!(
@@ -152,19 +210,30 @@ impl Snapshot {
             "cycle exceeds 1 hour or 64 MiB"
         );
         let mut data = Vec::with_capacity(bytes as usize);
-        let open = |s: &Scene| {
-            Renderer::from_asset(map, &s.file, &self.assets[&s.file])
-                .map(|(r, _)| r)
-                .with_context(|| format!("load {}", s.file.display()))
+        let mut layout = None;
+        let mut open = |s: &FileScene| {
+            let bytes = &self.assets[&s.file];
+            match (s.fps, &s.layout) {
+                (Some(rate), Some(expected)) => {
+                    ensure!(
+                        layout.get_or_insert_with(|| layout_fingerprint(map)) == expected,
+                        "recording requires its exact layout: {}",
+                        s.file.display()
+                    );
+                    Recording::new(map, bytes, rate).map(Source::Recording)
+                }
+                _ => Renderer::from_asset(map, &s.file, bytes).map(|(r, _)| Source::Effect(r)),
+            }
+            .with_context(|| format!("load {}", s.file.display()))
         };
         let fade_ns = if scenes.len() == 1 {
             0
         } else {
             u64::from(self.score.fade_ms) * 1_000_000
         };
-        // Keep the outgoing VM alive through its tail. Mix last -> first after
+        // Keep the outgoing source alive through its tail. Mix last -> first after
         // rendering the last dwell, so state is never reconstructed by seeking.
-        let blend = |i: usize, mut old: Renderer<'_>, frames: &mut [u8]| -> Result<()> {
+        let blend = |i: usize, mut old: Source<'_>, frames: &mut [u8]| -> Result<()> {
             if fade_ns == 0 {
                 return Ok(());
             }
@@ -181,7 +250,7 @@ impl Snapshot {
                 }
                 ensure!(!cancel(), "render cancelled");
                 let outgoing =
-                    old.sample(u64::from(prev.seconds) * 1_000_000 + ns / 1000, prev.seed)?;
+                    old.sample(u64::from(prev.seconds) * 1_000_000_000 + ns, prev.seed)?;
                 let f = ns as f64 / fade_ns as f64;
                 for (j, (dst, src)) in frame
                     .as_chunks_mut::<4>()
@@ -206,8 +275,8 @@ impl Snapshot {
             let start = data.len();
             for k in 0..s.seconds * fps {
                 ensure!(!cancel(), "render cancelled");
-                let us = u64::from(k) * 1_000_000 / u64::from(fps);
-                data.extend_from_slice(next.sample(us, s.seed)?);
+                let ns = u64::from(k) * 1_000_000_000 / u64::from(fps);
+                data.extend_from_slice(next.sample(ns, s.seed)?);
             }
             if let Some(old) = previous.replace(next) {
                 blend(i, old, &mut data[start..])?;

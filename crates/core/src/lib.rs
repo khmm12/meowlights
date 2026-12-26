@@ -13,6 +13,10 @@ impl Layout {
     pub fn sites(&self) -> &[[f32; 4]] {
         &self.sites
     }
+    /// Logical site index for each physical address, including duplicates.
+    pub fn wire(&self) -> &[usize] {
+        &self.wire
+    }
     pub fn volume(&self) -> bool {
         self.volume
     }

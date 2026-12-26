@@ -52,6 +52,12 @@ impl Service {
             u8::from(self.deck.device.is_some())
         );
         metric!(
+            "following",
+            "gauge",
+            "Whether automatic playback follows controller power cycles.",
+            u8::from(status["following"] == true)
+        );
+        metric!(
             "playing",
             "gauge",
             "Whether the current session is playing.",
@@ -108,7 +114,7 @@ impl Service {
         metric!(
             "playback_failures_total",
             "counter",
-            "Sessions ending with an error including manual override.",
+            "Sessions ending with an error.",
             totals.failures.load(Relaxed)
         );
         Ok(out)

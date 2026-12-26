@@ -9,7 +9,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 /// A self-contained, map-independent score. No names are ever opened as paths.
@@ -154,11 +153,7 @@ impl Project {
         } else {
             let score = self.playlist.as_ref().context("project needs a playlist")?;
             let snapshot = Snapshot::from_assets(score, &self.assets()?)?;
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let cycle = snapshot.render(&target.map, fps, || Instant::now() >= deadline)?;
-            let mut info = target.info.clone();
-            info["score_sha256"] = json!(cycle.fingerprint());
-            target.summarize(info, cycle.into_bytes(), fps)
+            target.render_score(snapshot, fps)?
         };
         render.info["revision"] = json!(revision);
         Ok(render)

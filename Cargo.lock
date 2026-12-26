@@ -961,11 +961,11 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meowlights"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "meowlights-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-connect"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "mlua",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-player"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "meowlights-core",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-studio"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-twinkly"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

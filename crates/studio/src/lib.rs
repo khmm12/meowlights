@@ -102,6 +102,23 @@ impl Target {
         info["abi"] = json!(1);
         Ok(self.summarize(info, data, fps))
     }
+    /// Only callers with an explicit trusted local path may resolve files.
+    /// A snapshot revision covers the score and exactly the assets it read.
+    pub fn local_show(&self, path: &Path, fps: u32) -> Result<Render> {
+        let snapshot = meowlights_player::Snapshot::load(path)?;
+        let mut render = self.render_score(snapshot, fps)?;
+        render.info["revision"] = render.info["score_sha256"].clone();
+        render.info["source"] = json!("local_show");
+        Ok(render)
+    }
+    fn render_score(&self, snapshot: meowlights_player::Snapshot, fps: u32) -> Result<Render> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let cycle = snapshot.render(&self.map, fps, || Instant::now() >= deadline)?;
+        let mut info = self.info.clone();
+        info["score_sha256"] = json!(cycle.fingerprint());
+        Ok(self.summarize(info, cycle.into_bytes(), fps))
+    }
     fn summarize(&self, mut info: Value, data: Vec<u8>, fps: u32) -> Render {
         let size = self.map.leds() * 4;
         let frames = data.len() / size;

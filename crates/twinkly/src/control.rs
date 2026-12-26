@@ -1,20 +1,21 @@
 //! One HTTP owner. Only reads retry on 401. Never expose response bodies or tokens.
-use super::Target;
+use super::{Target, Yield};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_core::Layout;
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
 pub(crate) struct Control<'a> {
-    target: &'a Target,
+    pub(super) target: &'a Target,
     base: String,
     http: ureq::Agent,
     header: String,
-    token: &'a AtomicU64,
+    refresh_on_expiry: bool,
+    pub(super) token: &'a AtomicU64,
 }
 #[derive(Debug)]
 struct Expired;
@@ -42,6 +43,7 @@ impl<'a> Control<'a> {
             ),
             target,
             header: String::new(),
+            refresh_on_expiry: true,
             token,
         }
     }
@@ -116,6 +118,10 @@ impl<'a> Control<'a> {
     pub fn get(&mut self, path: &str) -> Result<Value> {
         match self.request(path, None, &self.header) {
             Err(e) if e.is::<Expired>() => {
+                self.header.clear();
+                if !self.refresh_on_expiry {
+                    return Err(e);
+                }
                 self.identity()?;
                 self.login()?;
                 self.request(path, None, &self.header)
@@ -139,18 +145,25 @@ impl<'a> Control<'a> {
         );
         Ok(g)
     }
+    // Idle observation must not silently bridge a gap in our observations.
+    // Keep the entire edge, including preflight, within a single session.
+    // One-shot streams and library operations don't poll and may refresh.
+    pub fn poll_mode(&mut self) -> Result<String> {
+        self.refresh_on_expiry = false;
+        if self.header.is_empty() {
+            self.identity()?;
+            self.login()?;
+        }
+        self.mode()
+    }
     pub fn mode(&mut self) -> Result<String> {
-        Ok(self.get("led/mode")?["mode"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .context("missing mode")?
-            .to_owned())
+        parse_mode(&self.get("led/mode")?)
     }
     pub fn require(&mut self, expected: &str) -> Result<()> {
-        ensure!(
-            self.mode()? == expected,
-            "expected {expected}; yielding to controller"
-        );
+        let mode = self.mode()?;
+        if mode != expected {
+            return Err(Yield::Override(mode).into());
+        }
         Ok(())
     }
     pub fn set(&self, mode: &str) -> Result<()> {
@@ -165,31 +178,42 @@ impl<'a> Control<'a> {
         self.request("led/rt/frame", Some(frame), &self.header)?;
         Ok(())
     }
-    fn playlist(&mut self) -> Result<()> {
+    fn playlist(&mut self) -> Result<Value> {
         let p = self.get("playlist")?;
         ensure!(
             p["unique_id"] == self.target.playlist
                 && p["entries"].as_array().is_some_and(|e| !e.is_empty()),
             "fallback playlist mismatch"
         );
-        Ok(())
+        Ok(p["entries"].clone())
     }
-    pub fn preflight(&mut self, map: &Layout) -> Result<Value> {
+    pub fn preflight(&mut self, map: &Layout, stop: &AtomicBool) -> Result<Fallback> {
+        let check = || {
+            if stop.load(Ordering::Acquire) {
+                Err(Yield::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         self.identity()?;
-        self.login()?;
+        check()?;
+        if self.header.is_empty() {
+            self.login()?;
+        }
         self.require("playlist")?;
+        check()?;
         self.check_map(map)?;
-        self.playlist()?;
+        check()?;
+        let entries = self.playlist()?;
         let current = self.get("playlist/current")?;
-        ensure!(
-            current["id"].as_u64().is_some()
-                && current["unique_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()),
-            "missing playlist selection"
-        );
+        let prior = Fallback::new(entries, &current)?;
+        check()?;
         self.require("playlist")?;
-        Ok(current)
+        check()?;
+        // After preflight the RT monitor may rotate the UDP token in place.
+        self.refresh_on_expiry = true;
+        Ok(prior)
     }
     pub fn check_map(&mut self, map: &Layout) -> Result<()> {
         ensure!(
@@ -205,25 +229,93 @@ impl<'a> Control<'a> {
         }
         Ok(())
     }
-    pub fn release(&mut self, prior: &Value) -> Result<()> {
+    pub fn release(&mut self, prior: &Fallback) -> Result<()> {
         self.identity()?;
-        self.playlist()?;
+        self.require("rt")?;
+        ensure!(
+            self.playlist()? == prior.entries,
+            "fallback entries changed"
+        );
         self.require("rt")?;
         self.set("playlist")?;
-        self.require("playlist")?;
-        if self.get("playlist/current")?["unique_id"] != prior["unique_id"] {
-            self.playlist()?;
+        // Staying in RT is not a successful handoff or a manual override.
+        let after = self.mode()?;
+        ensure!(after != "rt", "controller still in RT after release");
+        if after != "playlist" {
+            return Err(Yield::Override(after).into());
+        }
+        if !prior.selected(&self.get("playlist/current")?)? {
+            ensure!(
+                self.playlist()? == prior.entries,
+                "fallback entries changed"
+            );
             self.require("playlist")?;
-            self.request(
+            self.write(
                 "playlist/current",
-                Some(json!({"id":prior["id"]}).to_string().as_bytes()),
-                &self.header,
+                json!({"id":prior.id}).to_string().as_bytes(),
             )?;
             ensure!(
-                self.get("playlist/current")?["unique_id"] == prior["unique_id"],
+                prior.selected(&self.get("playlist/current")?)?,
                 "could not restore playlist selection"
             );
         }
         self.require("playlist")
+    }
+}
+
+fn parse_mode(response: &Value) -> Result<String> {
+    Ok(response["mode"]
+        .as_str()
+        .filter(|m| {
+            (1..=32).contains(&m.len()) && m.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+        })
+        .context("missing or malformed mode")?
+        .to_owned())
+}
+
+// A numeric selection is only meaningful in its original ordered playlist.
+pub(super) struct Fallback {
+    entries: Value,
+    id: usize,
+}
+impl Fallback {
+    fn index(entries: &Value, current: &Value) -> Result<usize> {
+        let id = current["id"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .context("missing playlist index")?;
+        let uid = current["unique_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("missing playlist selection")?;
+        ensure!(
+            entries[id]["unique_id"] == uid,
+            "unknown playlist selection"
+        );
+        Ok(id)
+    }
+    fn new(entries: Value, current: &Value) -> Result<Self> {
+        let id = Self::index(&entries, current)?;
+        Ok(Self { entries, id })
+    }
+    fn selected(&self, current: &Value) -> Result<bool> {
+        Ok(Self::index(&self.entries, current)? == self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_is_bound_to_the_entry_not_just_the_movie() {
+        let entries = json!([{"unique_id":"a"}, {"unique_id":"a"}]);
+        let selected = json!({"id":1,"unique_id":"a"});
+        let fallback = Fallback::new(entries.clone(), &selected).unwrap();
+        assert!(fallback.selected(&selected).unwrap());
+        assert!(!fallback.selected(&json!({"id":0,"unique_id":"a"})).unwrap());
+        assert!(fallback.selected(&json!({"id":2,"unique_id":"a"})).is_err());
+        assert!(fallback.selected(&json!({"id":0})).is_err());
+        assert!(Fallback::new(entries, &json!({"id":1,"unique_id":"b"})).is_err());
     }
 }

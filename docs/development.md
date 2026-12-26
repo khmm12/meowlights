@@ -24,6 +24,7 @@ cargo build --locked --release
 python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
+python3 tests/follow.py target/release/meowlights
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/meowlights

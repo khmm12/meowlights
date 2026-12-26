@@ -12,8 +12,9 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-exe = Path(sys.argv[1]).resolve()
-layout = json.loads(Path("examples/spruce.json").read_bytes())
+layout = json.loads(
+    (Path(__file__).resolve().parents[1] / "examples/spruce.json").read_bytes()
+)
 count = len(layout["coordinates"])
 
 
@@ -61,6 +62,8 @@ class Controller(BaseHTTPRequestHandler):
                 return self.reply()
             if path == "playlist/current":
                 assert s.mode == "playlist"
+                if s.case == "reject_restore":
+                    return self.reply(code=1101)
                 s.position = json.loads(body)["id"]
                 return self.reply()
             if path == "led/rt/frame":
@@ -74,7 +77,7 @@ class Controller(BaseHTTPRequestHandler):
             return self.reply(version="test")
         elif path == "led/layout/full":
             s.maps += 1
-            if s.case == "remap" and s.maps == 2:
+            if s.case == "remap" and s.maps >= 2:
                 return self.reply(**{**layout, "coordinates": layout["coordinates"][::-1]})
             return self.reply(**layout)
         elif path == "playlist":
@@ -84,13 +87,16 @@ class Controller(BaseHTTPRequestHandler):
         elif path == "playlist/current":
             return self.reply(id=s.position, unique_id=["zero", "one"][s.position])
         elif path == "led/mode":
-            if s.first and s.frames:
-                if s.case == "override":
-                    s.mode = "off"
-                if s.case == "reload" and s.sessions == 1:
-                    return self.reply(401)
-            return self.reply(mode=s.mode)
+            return self.read_mode(s)
         return self.reply(404)
+
+    def read_mode(self, s):
+        if s.first and s.frames:
+            if s.case == "override":
+                s.mode = "off"
+            if s.case == "reload" and s.sessions == 1:
+                return self.reply(401)
+        return self.reply(mode=s.mode)
 
     do_POST = do_GET = handle_request
 
@@ -103,6 +109,9 @@ def collect(udp, s):
             data = udp.recv(2048)
         except TimeoutError:
             continue
+        if len(data) < 12:
+            s.errors.append("short fragment")
+            return
         idx = data[11]
         if not (
             data[0] == 3
@@ -122,7 +131,7 @@ def collect(udp, s):
             fragments = []
 
 
-def exercise(case, folder):
+def exercise(exe, case, folder):
     def put(name, obj):
         path = folder / name
         path.write_text(json.dumps(obj))
@@ -238,7 +247,8 @@ def exercise(case, folder):
 
 
 if __name__ == "__main__":
+    exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
         for case in ("wrong", "off", "remap", "nack", "override", "reload"):
-            exercise(case, Path(tmp))
+            exercise(exe, case, Path(tmp))

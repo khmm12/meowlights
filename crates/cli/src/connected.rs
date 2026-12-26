@@ -51,11 +51,17 @@ pub enum Server {
         #[arg(long)]
         map: Option<PathBuf>,
         /// Explicitly allow streaming to this pinned Twinkly controller
-        #[arg(long,requires_all=["map","allow"])]
+        #[arg(long, requires = "map")]
         device: Option<PathBuf>,
         /// Trusted local project to compile and permit for playback; repeat as needed
         #[arg(long)]
         allow: Vec<PathBuf>,
+        /// Trusted file score (local assets only); repeat to approve additional shows
+        #[arg(long)]
+        allow_show: Vec<PathBuf>,
+        /// Start one local show on a new off -> stable playlist edge, never at boot
+        #[arg(long, requires_all = ["device", "allow_show"], conflicts_with = "allow")]
+        follow_playlist: bool,
         #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=60))]
         fps: u32,
     },
@@ -74,6 +80,8 @@ impl Server {
                 map,
                 device,
                 allow,
+                allow_show,
+                follow_playlist,
                 fps,
             } => {
                 let stop = super::shutdown_flag()?;
@@ -85,6 +93,8 @@ impl Server {
                         map,
                         device,
                         allow,
+                        allow_show,
+                        follow_playlist,
                         fps,
                     },
                     stop,
