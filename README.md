@@ -8,7 +8,7 @@ Write one light effect and try it on different RGBW installations. MeowLights sa
 
 *Fireflies, a [Lua script](effects/fireflies.lua) running on the included 360-point virtual spruce. The GIF is a screen approximation, not footage of a physical tree.*
 
-**0.3.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. `--device` opts into live access. Only `library apply` writes onboard movies or playlists. No cloud account or device discovery. Not affiliated with Twinkly.
+**0.4.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. `--device` opts into live access. Only `library apply` writes onboard movies or playlists. No cloud account or device discovery. Not affiliated with Twinkly.
 
 ## First preview
 
@@ -21,6 +21,38 @@ cargo build --release --locked
 ```
 
 In the binary kit, use `./meowlights` instead of `./target/release/meowlights` and skip the build. Use a fresh output name each time. Only MP4 output needs FFmpeg.
+
+## Agent Kit: from a brief to a portable show
+
+Start with [Winter](examples/winter.meow.json). The first command renders a 12-second loop. The second imports a snapshot for editing; keep the returned `revision`. Neither requires a playback server.
+
+```sh
+./target/release/meowlights --json project examples/winter.meow.json --sheet winter.jpg --preview winter.mp4
+./target/release/meowlights --json project examples/winter.meow.json --import-into .meowlights
+```
+
+**CLI only:** give your agent [the authoring skill](skills/meowlights/SKILL.md) and a copy of the project. Edit the copy, not a stored revision. Add `--map PATH` for a saved layout, `--effect ruby.lua --seconds 6 --seed 42` to review one asset, or `--export NEW_DIR` for wire frames. Only MP4 requires FFmpeg.
+
+**Local MCP:** register the executable in a trusted, project-scoped stdio client. Example for Claude Code (`.mcp.json`); use the same command and arguments in the `mcp_servers.meowlights` section of Codex TOML or Hermes YAML. Replace both paths with absolute paths on the tool runner. Add `--map` and its path as two extra arguments to pin a saved map. Otherwise the only target is a simulated spruce. No ports, cloud credentials, device tools or shell needed by the client.
+
+```json
+{
+  "mcpServers": {
+    "meowlights": {
+      "command": "/absolute/path/to/meowlights",
+      "args": ["mcp", "--workspace", "/absolute/path/to/.meowlights"]
+    }
+  }
+}
+```
+
+Try: *Open revision …, give the gold wave a longer tail, and show me the loop before and after.* Provide [effect design](skills/effect-designer/SKILL.md), [composition](skills/show-composer/SKILL.md) and [visual review](skills/visual-review/SKILL.md) as needed. Only give tools to trusted agents; code and tool output may reach the model provider.
+
+1. `list_targets` / `inspect_layout` describe the pinned map. Use `list_effects` and `read_effect` with a revision to resume work.
+2. `validate_effect` checks one sample. `save_effect` takes `name`, `source` and an optional parent `revision`. Omit the parent only for a new project. Use the new digest for the next edit; saving never updates a mutable “latest”.
+3. `analyze_effect` measures motion, wrap and coverage. `preview_effect` returns these plus an eight-frame JPEG. `save_playlist` takes a revision and a `playlist` object. `preview_playlist` actually runs the full cycle; add `video:true` for an MP4 **on the runner**. Files are not automatically uploaded to chat.
+
+**Project v1** is JSON: `version: 1`, `effects` (flat ASCII names → Lua text or standard base64 `.wasm` / `.mask.wasm`), optional `playlist` (score syntax below; asset names only). No map, credentials or filesystem references. Up to 128 assets and 8 MiB including formatting. A revision hashes the CLI’s normalized JSON; the rendered bytes also depend on map and fps. Imports validate structure, not shader behavior. Use trusted projects and a private workspace. Jobs run serially; rendering has a 60-second cooperative budget. MCP movies are limited to 3,600 frames. Archive previews or start a fresh workspace at 512 MiB or 1,024 entries; nothing is auto-evicted.
 
 ## Write your first effect
 
@@ -157,7 +189,7 @@ The backup contains inventory and playlist metadata, **not movie bytes**. The cl
 
 ## Development and limits
 
-`crates/core` normalizes coordinates and runs both backends. `crates/cli` projects wire bytes, encodes video and exports files. The [CI workflow](.github/workflows/ci.yml) tests Linux, macOS and Windows; Linux also runs the MP4 smoke test. Build the sample modules and transitions above first. Then run with Python 3.10+ and FFmpeg:
+`crates/core` normalizes coordinates and runs both backends. `crates/studio` renders projects, metrics and previews for both `crates/cli` and `crates/mcp`. CLI also exports files. The [CI workflow](.github/workflows/ci.yml) tests Linux, macOS and Windows; Linux also runs the MP4 smoke test. Build the sample modules and transitions above first. Then run with Python 3.10+ and FFmpeg:
 
 ```sh
 cargo fmt --all --check
@@ -168,6 +200,7 @@ python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/library.py target/release/meowlights
+uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights
 ```
 
 Single-effect commands: Defaults: 10 s, 30 fps, seed 42. `--seconds` and `--fps` each accept 1–60; hardware limits vary. Maximum 4,096 addresses and 64 MiB raw output. Lua accepts text up to 256 KiB with an 8 MiB VM limit and a 2 million instruction hook for initialization and each full frame. WASM runs in wasmi without host imports, with 8 MiB linear memory and a fuel budget. These are resource limits, not security isolation. Use trusted effects. See [third-party notices](NOTICE.md).

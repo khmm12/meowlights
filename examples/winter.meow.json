@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "effects": {
+    "jade.lua": "-- Jade snowfall: a falling veil with pearl glints. Six seconds.\nlocal tau,cos,sin,exp=2*math.pi,math.cos,math.sin,math.exp\nreturn function(x,y,z,u,t,seed)\n  local a=tau*((t%6)/6)\n  local veil=0.5+0.5*cos(tau*u+5*y+a)\n  local fringe=exp(3.6*(cos(tau*y+2*a+0.8*sin(tau*u-a))-1))\n  local drop=(0.5+0.5*cos(57*x+39*z+9*y+seed))^4\n  local snow=drop*exp(8*(cos(tau*y+4*a+11*x+7*z)-1))\n  local glint=(0.5+0.5*sin(83*x+127*y+71*z+5*a))^21\n  return 5+125*glint+164*snow, 52+76*veil+93*fringe+119*snow, 34+30*veil+60*fringe, 5+41*fringe+121*glint+210*snow\nend",
+    "ruby.lua": "-- Cranberry sunrise: gold fronts rise through velvet red. Six seconds.\nlocal tau,cos,sin,exp=2*math.pi,math.cos,math.sin,math.exp\nreturn function(x,y,z,u,t,seed)\n  local a=tau*((t%6)/6)\n  local rib=tau*y-2*a+0.65*cos(tau*u+a)+0.4*x\n  local fire=exp(4*(cos(rib)-1))\n  local silk=(0.5+0.5*cos(tau*u+4*y-a))^2\n  local star=(0.5+0.5*sin(71*x+143*y+31*z+seed+6*a))^16\n  local crown=exp(-19*(1-y))*fire\n  return 98+72*silk+134*fire, 5+120*fire+52*star, 15+22*silk, 4+44*fire+star*(50+159*fire)+133*crown\nend"
+  },
+  "playlist": {
+    "fade_ms": 1250,
+    "scenes": [
+      {
+        "file": "ruby.lua",
+        "seconds": 6,
+        "seed": 42,
+        "transition": null
+      },
+      {
+        "file": "jade.lua",
+        "seconds": 6,
+        "seed": 42,
+        "transition": null
+      }
+    ]
+  }
+}
