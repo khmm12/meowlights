@@ -10,7 +10,28 @@ use meowlights_studio::{
     DEMO, Project, Target, Workspace, bounded, digest, layout, parent, save, video,
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+// Both the server and standalone player shut down outside the signal handler.
+fn shutdown_flag() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        for signal in [SIGINT, SIGHUP, SIGTERM] {
+            signal_hook::flag::register(signal, stop.clone())?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let flag = stop.clone();
+        ctrlc::set_handler(move || flag.store(true, std::sync::atomic::Ordering::Release))?;
+    }
+    Ok(stop)
+}
 
 #[derive(Parser)]
 #[command(

@@ -6,10 +6,6 @@ use serde_json::{Value, json};
 use std::{
     net::SocketAddrV4,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 #[derive(Subcommand)]
@@ -80,9 +76,7 @@ impl Server {
                 allow,
                 fps,
             } => {
-                let stop = Arc::new(AtomicBool::new(false));
-                let signal = stop.clone();
-                ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+                let stop = super::shutdown_flag()?;
                 connect::run(
                     Settings {
                         state,

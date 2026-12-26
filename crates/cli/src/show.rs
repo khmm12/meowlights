@@ -4,14 +4,7 @@ use clap::Args;
 use meowlights_core::Layout;
 use meowlights_player::{Cycle, Snapshot, play};
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 #[derive(Args)]
 struct Input {
     /// Trusted local score; asset paths are relative to its directory
@@ -73,9 +66,7 @@ pub struct Serve {
     device: Option<PathBuf>,
 }
 pub fn serve(o: Serve) -> Result<Value> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = stop.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+    let stop = super::shutdown_flag()?;
     let (map, cycle, initial) = o.input.compile(|| stop.load(Ordering::Acquire))?;
     let limit = o.duration.map(Duration::from_secs);
     let live = o.device.is_some();
