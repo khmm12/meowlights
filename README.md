@@ -8,11 +8,11 @@ Write one light effect and try it on different RGBW installations. MeowLights sa
 
 *Fireflies, a [Lua script](effects/fireflies.lua) running on the included 360-point virtual spruce. The GIF is a screen approximation, not footage of a physical tree.*
 
-**0.4.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. `--device` opts into live access. Only `library apply` writes onboard movies or playlists. No cloud account or device discovery. Not affiliated with Twinkly.
+**0.5.0 works offline by default.** Preview MP4, export recordings or run a hot-reloadable playlist. `--device` opts into live access. Only `library apply` writes onboard movies or playlists. No cloud account or device discovery. Not affiliated with Twinkly.
 
 ## First preview
 
-From the repository root, use current stable Rust, Cargo, a C compiler and FFmpeg with libx264. Lua 5.4 builds into the executable. No system Lua, Python or hardware is required for this example. Cargo downloads dependencies on the first build.
+From the repository root, use current stable Rust, Cargo, a C compiler, CMake and FFmpeg with libx264. Lua 5.4 builds into the executable. No system Lua, Python or hardware is required for this example. Cargo downloads dependencies on the first build.
 
 ```sh
 cargo build --release --locked
@@ -53,6 +53,39 @@ Try: *Open revision …, give the gold wave a longer tail, and show me the loop 
 3. `analyze_effect` measures motion, wrap and coverage. `preview_effect` returns these plus an eight-frame JPEG. `save_playlist` takes a revision and a `playlist` object. `preview_playlist` actually runs the full cycle; add `video:true` for an MP4 **on the runner**. Files are not automatically uploaded to chat.
 
 **Project v1** is JSON: `version: 1`, `effects` (flat ASCII names → Lua text or standard base64 `.wasm` / `.mask.wasm`), optional `playlist` (score syntax below; asset names only). No map, credentials or filesystem references. Up to 128 assets and 8 MiB including formatting. A revision hashes the CLI’s normalized JSON; the rendered bytes also depend on map and fps. Imports validate structure, not shader behavior. Use trusted projects and a private workspace. Jobs run serially; rendering has a 60-second cooperative budget. MCP movies are limited to 3,600 frames. Archive previews or start a fresh workspace at 512 MiB or 1,024 entries; nothing is auto-evicted.
+
+## Connected Mode: a private library and player
+
+Keep MCP on the **tool runner**, not on the public internet. The same stdio process can use a paired HTTPS profile over a LAN or VPN. The model provider needs no route to your home. If the runner cannot reach the server, send a `.meow.json` file instead. No relay or inbound connection to the runner.
+
+**Try it on one machine.** Run these commands in the unpacked kit (in a source checkout substitute `./target/release/meowlights`). Use a private directory. The default `127.0.0.1:7491` is local only. For two machines, pass `--listen PRIVATE_IPV4:7491` at initialization. Use a fixed LAN or VPN address; restrict the port to trusted peers with a firewall. Do not forward the port or put it behind public ingress.
+
+```sh
+./meowlights server init --state .meowlights-server
+./meowlights server invite --state .meowlights-server --role author -o editor.meow-invite
+./meowlights server run --state .meowlights-server --allow examples/winter.meow.json
+```
+
+**On the runner**, use another terminal. Transfer the invitation securely; it carries a one-use secret and the server certificate. Pair within ten minutes. Keep the grant ID printed by `invite`. Use the JSON below in place of the local MCP entry, substituting absolute paths. Give each agent its own profile and workspace.
+
+```sh
+./meowlights pair editor.meow-invite --profile home.meow-profile
+./meowlights remote --profile home.meow-profile status
+./meowlights remote --profile home.meow-profile push examples/winter.meow.json
+./meowlights remote --profile home.meow-profile list
+```
+
+```json
+{"command":"/absolute/path/to/meowlights","args":["mcp","--workspace","/private/work","--profile","/private/home.meow-profile"]}
+```
+
+- `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
+- `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
+- `operator` also gets `play_project` and `stop_player`. Only trusted local `--allow FILE` projects are pre-rendered at server startup (repeatable, up to 32 cycles / 128 MiB). Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Nothing auto-plays.
+
+**Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the transport limitations below. Ctrl+C attempts restoration; check the controller on failure.
+
+**Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
 
 ## Write your first effect
 
@@ -201,6 +234,7 @@ python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights
+uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/meowlights
 ```
 
 Single-effect commands: Defaults: 10 s, 30 fps, seed 42. `--seconds` and `--fps` each accept 1–60; hardware limits vary. Maximum 4,096 addresses and 64 MiB raw output. Lua accepts text up to 256 KiB with an 8 MiB VM limit and a 2 million instruction hook for initialization and each full frame. WASM runs in wasmi without host imports, with 8 MiB linear memory and a fuel budget. These are resource limits, not security isolation. Use trusted effects. See [third-party notices](NOTICE.md).

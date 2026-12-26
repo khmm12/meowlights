@@ -1,7 +1,7 @@
 ---
 name: meowlights
 description: Use for MeowLights effects. Build, preview and export.
-version: 0.4.0
+version: 0.5.0
 ---
 # MeowLights • offline effect author
 
@@ -16,6 +16,11 @@ If MeowLights MCP tools are available, no shell is needed. Use them serially. In
 3. Call `preview_playlist` with the **new** revision, `fps:30` and `video:true` for the final cut. Follow `visual-review`. Attach the MP4 if your client can access it; a path on a remote runner is not an attachment. Offer the portable `.meow.json`, not an entire workspace. No device tools.
 
 CLI alternative: copy `examples/winter.meow.json` to a new file, set `effects` to name → Lua text, then set `playlist`. `./meowlights --json project FILE --sheet NEW.jpg --preview NEW.mp4` uses the same engine. Use `--effect NAME --seconds N --seed S` for one effect. `--import-into DIR` instead of render flags gives a revision to a matching MCP workspace.
+
+## Connected Mode (optional, 0.5+)
+Use only a preconfigured project-scoped profile. Do not read credentials or change server policy. If `player_status` is absent, stay offline. Check target and instance before work. Reconnect after a server/map change. `list_projects` → `pull_project` copies immutable source to the local workspace; review it before rendering. Keep edits local by default. Only on explicit permission use `push_project` and verify the exact digest via `list_projects`. It publishes every asset to all readers; it neither approves nor plays anything.
+
+Playback is a separate operator task, not part of authoring. Only on explicit request check `player_status` for target, `live`, idle state, instance and approved revision. Match the preview's fps and `wire_sha256` to the approved render. Use `play_project` with that instance and revision; verify matching session, `playing` and increasing frames. Never blindly retry. On an explicit stop request use `stop_player` with the current session ID and verify `idle`. Report `failed` rather than claiming restoration. Disconnecting does not stop playback.
 
 ## Design
 Identify a dominant movement, a palette and the loop time. Start mid-motion. Choose broad spatial gestures on sparse trees. On curtains preserve negative space; avoid whole-installation flashes. Use only a user-provided layout `--map PATH`. Otherwise omit the flag and label the result as a simulated spruce. `inspect --map PATH` only reads a file. Real mapping is normalized, not physical scale.
