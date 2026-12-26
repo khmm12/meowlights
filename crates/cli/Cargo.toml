@@ -1,0 +1,22 @@
+[package]
+name = "meowlights-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+
+[[bin]]
+name = "meowlights"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+meowlights-core = {path = "../core"}
+serde_json.workspace = true
+clap = {version = "4", features = ["derive"]}
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

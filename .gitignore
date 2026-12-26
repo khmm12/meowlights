@@ -1,0 +1,8 @@
+/target/
+/local/
+/dist/
+*.wasm
+*.mp4
+*.wrgb
+*.xled
+__pycache__/

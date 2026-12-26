@@ -1,0 +1,24 @@
+---
+name: meowlights
+description: Use for MeowLights effects. Build, preview and export.
+version: 0.1.1
+---
+# MeowLights • offline effect author
+
+## When to Use
+Turn a natural language lighting idea into an actual spatial effect. The agent authors the effect. The CLI has no language model or device access. Start at the unpacked kit root. Use a fresh folder per iteration and an absolute executable path. In the source tree build `cargo build --release --locked` and use `target/release/meowlights`. In the binary kit use `./meowlights`. No cloud or controller setup. Do not write to devices, publish a private map or modify a running service.
+
+## Design
+Identify a dominant movement, a palette and the loop time. Start mid-motion. Choose broad spatial gestures on sparse trees. On curtains preserve negative space; avoid whole-installation flashes. Use only a user-provided layout `--map PATH`. Otherwise omit the flag and label the result as a simulated spruce. `inspect --map PATH` only reads a file. Real mapping is normalized, not physical scale.
+
+## Author or reuse
+Use normalized coordinates: `x,z` in [-1,1], `y` from 0 to 1 upwards, `z=0` on planes. `u` measures one turn around a tree or a horizontal fraction across a curtain. Wrap angular math. Use position, time and seed, never wire order, counters or prior frames. Return RGBW code values 0..255, not wire bytes.
+
+**Lua (quick iteration).** Run `./meowlights --json new effect aurora --lang lua`. Edit `aurora.lua` to return a function `function(x,y,z,u,t,seed)` yielding four finite numbers `r,g,b,w`. Time is in seconds; `(t % 10) / 10` gives a repeating ten-second fraction. Only `math` without random functions is exposed. Avoid allocations per point; the VM persists, and the instruction budget covers the whole frame. See `effects/fireflies.lua` (10 s). No compilation needed.
+
+**Rust → WASM.** Run `./meowlights --json new effect aurora` instead. Edit `aurora.rs`, retaining `meowlights::export!(shade);`. Implement `shade(Point, Clock) -> Rgbw` with the embedded SDK and standard Rust math. `c.phase(10000)` is a repeating ten-second fraction. Return `Rgbw::from_codes([r,g,b,w])`. No filesystem, env, unsafe code, dependencies, include macros, build scripts or controller access. Only compile reviewed, locally written source; a WASM runtime does not sandbox compilation. Run `./meowlights --json build aurora.rs -o aurora.wasm` with rustc and wasm32-unknown-unknown installed. For trusted ABI v1 WASM skip compilation. Examples: solstice 10 s, tide 8 s, ribbons 6 s.
+
+## Check and deliver
+1. `./meowlights --json preview aurora.lua --seconds 10 --seed 42 -o aurora.mp4` with `--map PATH` where available. Substitute `aurora.wasm` for Rust here and below. FFmpeg must support libx264. Match the loop duration. Inspect frames visually and check JSON for `ok: true`, motion, `endpoint_matches: true` and `check_loop: false`. Investigate warnings or errors before delivery. Use fresh destinations for each run.
+2. If requested, `./meowlights --json export aurora.lua --seconds 10 --seed 42 -o recording` with identical map, seed and fps. Verify `wire_sha256` matches preview. `--max-frames` is only a user-supplied frame budget after overhead, never a remote capacity check. Regenerate after remapping. Never substitute a movie for a portable effect.
+3. Return the actual MP4 and a short description including duration. Note the screen's approximate colors and distinguish synthetic from saved maps. For variants keep seed and camera fixed. Retain the exact source, module if applicable, and reports for revisions. Only share the WASM or source by default, not private layout data. No deploy step in this kit.
