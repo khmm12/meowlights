@@ -26,8 +26,9 @@ jobs:
           cargo fmt --all --check
           rustfmt --edition 2024 --check effects/*.rs transitions/*.rs crates/cli/templates/*.rs
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          ruff format --check tests
-          ruff check tests
+          ruff format --check tests scripts
+          ruff check tests scripts
+          python3 scripts/check_docs.py
       - name: Lint GitHub Actions
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
   test:
@@ -72,3 +73,79 @@ jobs:
           "$RUNNER_TEMP/agent-test/bin/python" -m pip install mcp==2.0.0
           "$RUNNER_TEMP/agent-test/bin/python" tests/agent.py target/release/meowlights
           "$RUNNER_TEMP/agent-test/bin/python" tests/connected.py target/release/meowlights
+      - name: Assemble and test native kit
+        shell: bash
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python3 scripts/package.py
+      - name: Build and verify Linux server image
+        if: runner.os == 'Linux'
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t meowlights:ci .
+          docker run --rm --network none --read-only --cap-drop ALL meowlights:ci --version
+          docker run --rm --network none --read-only --cap-drop ALL meowlights:ci project examples/winter.meow.json
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            docker save meowlights:ci | gzip -1 > "dist/meowlights-${GITHUB_REF_NAME#v}-docker-linux-x86_64.tar.gz"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: kit-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [quality, test]
+    concurrency:
+      group: publish-meowlights
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: kit-*
+          merge-multiple: true
+          path: dist
+      - name: Publish only a tested version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF_NAME == "v$version" ]]
+          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name' > "$RUNNER_TEMP/tags"
+          python3 - "$version" "$RUNNER_TEMP/tags" <<'PY'
+          import re, sys
+          def key(tag):
+              return tuple(map(int, tag.removeprefix("v").split(".")))
+          for tag in open(sys.argv[2]):
+              tag = tag.strip()
+              if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and key(tag) >= key(sys.argv[1]):
+                  sys.exit(f"Refusing duplicate or older release: {tag} already exists")
+          PY
+          cd dist
+          for file in "meowlights-$version-linux-x86_64.tar.gz" meowlights-"$version"-macos-*.tar.gz meowlights-"$version"-windows-*.zip "meowlights-$version-docker-linux-x86_64.tar.gz"; do
+            test -s "$file"
+          done
+          sha256sum meowlights-* > SHA256SUMS
+          docker load -i "meowlights-$version-docker-linux-x86_64.tar.gz"
+          test "$(docker run --rm --network none meowlights:ci --version)" = "meowlights $version"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "MeowLights $version" --generate-notes SHA256SUMS meowlights-*
+          docker tag meowlights:ci "$image:$version"
+          docker push "$image:$version"
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          docker tag meowlights:ci "$image:latest"
+          docker push "$image:latest"
+          gh release download "$GITHUB_REF_NAME" -D "$RUNNER_TEMP/download"
+          (cd "$RUNNER_TEMP/download" && sha256sum -c "$GITHUB_WORKSPACE/dist/SHA256SUMS")
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/assets"
+          printf '%s\n' SHA256SUMS meowlights-* | sort | diff -u - "$RUNNER_TEMP/assets"

@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!LICENSE
+!NOTICE.md
+!target/
+target/*
+!target/release/
+target/release/*
+!target/release/meowlights
+!examples/
+examples/*
+!examples/winter.meow.json
