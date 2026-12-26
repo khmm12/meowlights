@@ -4,6 +4,8 @@ mod lease;
 pub mod library;
 use anyhow::{Result, ensure};
 use control::Control;
+/// Controller returned HTTP 401. Authentication is renewed on the next mode poll.
+pub use control::Expired as SessionExpired;
 use meowlights_core::Layout;
 use serde::Deserialize;
 use std::{

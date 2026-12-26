@@ -41,6 +41,14 @@ class WatchController(Controller):
         if s.case == "expired_preflight" and s.maps == 2 and s.sessions == 1:
             return self.reply(401)
         mode = s.mode
+        if mode == "playlist" and s.mode_reads[-1:] == ["off"] and s.faults:
+            code = s.faults.pop(0)
+            if code == 401:
+                # Another client selects playlist and invalidates our session.
+                s.header = "other-client"
+            return self.reply(code)
+        if mode == "playlist" and s.mode_reads[-1:] == ["off"]:
+            s.playlist_at = time.monotonic()
         s.mode_reads.append(mode)
         return self.reply(mode=mode)
 
@@ -53,6 +61,7 @@ class WatchServer(HTTPServer):
         self.frames: list[tuple[int, bytes]] = []
         self.errors: list[str] = []
         self.mode_reads: list[str] = []
+        self.faults: list[int] = []
         self.mode, self.position = "playlist", 1
         self.sessions = self.maps = 0
         self.first: bytes | None = None
@@ -367,6 +376,32 @@ def remapped_controller(cli, s, cmd):
     print("PASS controller remap blocks takeover without writes or UDP")
 
 
+def interrupted_power_on(cli, s, cmd):
+    with cli.server(*cmd):
+        [approved] = until_idle(cli, "playlist")["approved"]
+        observe(s, "off")
+        s.faults = {"power_on": [401], "repeat_expiry": [401, 401], "unavailable": [503]}[
+            s.case
+        ]
+        observe(s, "playlist")
+        assert not s.faults
+        if s.case == "power_on":
+            start_playing(cli, s, approved["revision"], changed_at=s.playlist_at)
+            assert s.sessions == 2 and s.writes == ["led/mode", "led/rt/frame"]
+            assert all(token == 2 for token, _ in s.frames)
+            observe(s, "movie")
+            until_idle(cli, "movie")
+            assert s.writes == ["led/mode", "led/rt/frame"]
+            print(
+                "PASS power-on token rotation: stable playlist, renewed UDP, manual override"
+            )
+        else:
+            quiet(s, seconds=STABLE + 0.75)
+            until_idle(cli, "playlist")
+            assert not s.maps
+            print(f"PASS {s.case} discards the power-on edge")
+
+
 def expired_preflight(cli, s, cmd):
     with cli.server(*cmd):
         until_idle(cli, "playlist")
@@ -417,6 +452,9 @@ def run(exe, root):
         invalid_flags(cli, s, score, recorded, capture, pin)
         follow_lifecycle(cli, s, command_args(score, capture, pin), report)
     for case, check in (
+        ("power_on", interrupted_power_on),
+        ("repeat_expiry", interrupted_power_on),
+        ("unavailable", interrupted_power_on),
         ("remap", remapped_controller),
         ("reject_restore", reject_restore),
         ("expired_preflight", expired_preflight),

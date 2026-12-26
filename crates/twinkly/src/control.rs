@@ -18,7 +18,7 @@ pub(crate) struct Control<'a> {
     pub(super) token: &'a AtomicU64,
 }
 #[derive(Debug)]
-struct Expired;
+pub struct Expired;
 impl std::fmt::Display for Expired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("session expired")
@@ -145,8 +145,8 @@ impl<'a> Control<'a> {
         );
         Ok(g)
     }
-    // Idle observation must not silently bridge a gap in our observations.
-    // Keep the entire edge, including preflight, within a single session.
+    // Surface expiry to the follower. Only it can decide whether a fresh
+    // poll is still timely. Never silently retry a preflight read.
     // One-shot streams and library operations don't poll and may refresh.
     pub fn poll_mode(&mut self) -> Result<String> {
         self.refresh_on_expiry = false;

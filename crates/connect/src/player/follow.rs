@@ -2,7 +2,7 @@
 //! lock; polling, preflight, the playback clock and release run outside it.
 use super::{Counters, Deck, Playback, Player};
 use anyhow::{Context, Result, ensure};
-use meowlights_twinkly::{Controller, ReleaseFailed, Yield};
+use meowlights_twinkly::{Controller, ReleaseFailed, SessionExpired, Yield};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -14,39 +14,53 @@ use std::{
 };
 
 #[derive(Default)]
-struct Gate {
-    armed: bool,
-    rising: Option<Instant>,
-    playlist: Option<Instant>,
+enum Gate {
+    #[default]
+    Idle,
+    Off(Instant),
+    Renewing(Instant),
+    Rising {
+        since: Instant,
+        playlist: Option<Instant>,
+    },
 }
 impl Gate {
-    fn reset(&mut self) {
-        *self = Self::default();
+    fn interrupt(&mut self, expired: bool) {
+        // A second client can invalidate our token while turning the lights on.
+        // Keep only the last confirmed OFF, never a partial stability interval.
+        *self = match *self {
+            Self::Off(last) if expired => Self::Renewing(last),
+            _ => Self::Idle,
+        };
     }
+
     fn observe(&mut self, mode: &str, now: Instant) -> bool {
         if mode == "off" {
-            self.reset();
-            self.armed = true;
+            *self = Self::Off(now);
             return false;
         }
-        if !self.armed {
+        // Consume by default, including before a potentially failed preflight.
+        let (since, playlist) = match std::mem::take(self) {
+            Self::Idle => return false,
+            Self::Off(_) => (now, None),
+            Self::Renewing(last) => {
+                if mode != "playlist" || now.duration_since(last) > Duration::from_secs(2) {
+                    return false;
+                }
+                (now, None)
+            }
+            Self::Rising { since, playlist } => (since, playlist),
+        };
+        if mode == "rt" || now.duration_since(since) > Duration::from_secs(15) {
             return false;
         }
         // Automation can briefly restore a color before selecting the playlist.
-        let rising = *self.rising.get_or_insert(now);
-        if mode == "rt" || now.duration_since(rising) > Duration::from_secs(15) {
-            self.reset();
-            return false;
+        let playlist = (mode == "playlist").then_some(playlist.unwrap_or(now));
+        if playlist.is_some_and(|start| now.duration_since(start) >= Duration::from_secs(3)) {
+            return true;
         }
-        if mode != "playlist" {
-            self.playlist = None;
-            return false;
-        }
-        if now.duration_since(*self.playlist.get_or_insert(now)) < Duration::from_secs(3) {
-            return false;
-        }
-        self.reset(); // Consume the edge before preflight, even if it fails.
-        true
+        *self = Self::Rising { since, playlist };
+        false
     }
 }
 
@@ -156,8 +170,12 @@ fn watch(
         let mode = match connection.mode() {
             Ok(m) => m,
             Err(e) => {
-                gate.reset();
+                gate.interrupt(e.is::<SessionExpired>());
                 state.lock().unwrap().mode = None;
+                if matches!(gate, Gate::Renewing(_)) {
+                    thread::park_timeout(Duration::from_millis(500));
+                    continue;
+                }
                 if !offline {
                     eprintln!("waiting for controller: {e:#}");
                 }
@@ -353,12 +371,39 @@ mod tests {
     }
 
     #[test]
-    fn broken_observation_discards_off_and_stability() {
+    fn renewal_needs_a_recent_off_and_a_full_new_stability_interval() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        assert!(!gate.observe("off", now));
+        gate.interrupt(true);
+        let resumed = now + Duration::from_secs(2);
+        assert!(!gate.observe("playlist", resumed));
+        assert!(!gate.observe("playlist", resumed + Duration::from_millis(2999)));
+        assert!(gate.observe("playlist", resumed + Duration::from_secs(3)));
+        assert!(!gate.observe("playlist", resumed + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn renewal_cannot_bridge_a_long_gap_or_another_mode() {
+        let now = Instant::now();
+        for (ms, mode) in [(2001, "playlist"), (500, "movie"), (500, "rt")] {
+            let mut gate = Gate::default();
+            assert!(!gate.observe("off", now));
+            gate.interrupt(true);
+            let resumed = now + Duration::from_millis(ms);
+            assert!(!gate.observe(mode, resumed));
+            assert!(!gate.observe("playlist", resumed + Duration::from_secs(1)));
+            assert!(!gate.observe("playlist", resumed + Duration::from_secs(4)));
+        }
+    }
+
+    #[test]
+    fn expiry_during_stabilization_discards_the_edge() {
         let mut gate = Gate::default();
         let now = Instant::now();
         assert!(!gate.observe("off", now));
         assert!(!gate.observe("playlist", now));
-        gate.reset();
+        gate.interrupt(true);
         assert!(!gate.observe("playlist", now + Duration::from_secs(3)));
         assert!(!gate.observe("playlist", now + Duration::from_secs(6)));
     }

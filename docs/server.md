@@ -46,14 +46,16 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 Use exactly one `--allow-show` and no `--allow` with this flag. Your existing automation still controls power and selects the onboard playlist. MeowLights waits until it observes `off` and then a stable `playlist` for three seconds within the first 15 seconds after power-on. Starting the server with the lights already on does not take control. `following` describes the policy, not playback: check `state` and increasing `frames`. Manual mode changes win. Operators cannot start another show while following; stopping the active session does not disable the policy. A new off/on cycle can start the next session. A crash or loss of connectivity may prevent restoration.
 
-If the controller session expires before takeover, a fresh off/on cycle is required. If the original playlist selection cannot be restored, `state: failed` and `meowlights_failed 1` remain visible while waiting, even if the mode reads `playlist`. Check the selection manually. The server does not retry the write and exits with an error on shutdown unless a new session takes over or confirms restoration.
+Home Assistant can invalidate the session as it turns the lights on. After a single `401` immediately following `off`, the server rechecks the controller identity and signs in again. It must see `playlist` within two seconds of the last `off`, then observe the full three seconds of stability. A second failure, loss of contact or session expiry during stabilization or preflight requires a fresh off/on cycle.
+
+If the original playlist selection cannot be restored, `state: failed` and `meowlights_failed 1` remain visible while waiting, even if the mode reads `playlist`. Check the selection manually. The server does not retry the write and exits with an error on shutdown unless a new session takes over or confirms restoration.
 
 ## Docker · Linux x86_64
 
 The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. Host networking lets the server bind the exact private IP in its certificate. This example binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. If registry access is unavailable, load the release’s `docker-linux-x86_64.tar.gz` with `docker load -i FILE` and use `image=meowlights:ci` instead.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.7.0
+image=ghcr.io/khmm12/meowlights:0.7.1
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \
