@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/sdk", "crates/cli", "crates/player", "crates/twinkly", "crates/studio", "crates/mcp"]
+members = ["crates/core", "crates/sdk", "crates/cli", "crates/player", "crates/twinkly", "crates/studio", "crates/mcp", "crates/connect"]
 default-members = ["crates/cli"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 license = "MIT"
 repository = "https://github.com/khmm12/meowlights"
 edition = "2024"

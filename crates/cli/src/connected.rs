@@ -1,0 +1,125 @@
+use anyhow::Result;
+use clap::Subcommand;
+use meowlights_connect::{self as connect, Client, Role, Settings};
+use meowlights_studio::{Project, bounded, save};
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Subcommand)]
+pub enum Server {
+    /// Generate an HTTPS identity for a fixed private IPv4 address
+    Init {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7491")]
+        listen: SocketAddrV4,
+    },
+    /// Create a private one-use invitation valid for ten minutes
+    Invite {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, default_value = "reader", help = "reader, author or operator")]
+        role: Role,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Permanently disable an invitation or paired profile by grant ID
+    Revoke {
+        #[arg(long)]
+        state: PathBuf,
+        id: String,
+    },
+    /// Run a private HTTPS library and player. Simulated playback unless --device is set
+    Run {
+        #[arg(long)]
+        state: PathBuf,
+        /// Share geometry only with paired clients, never device credentials
+        #[arg(long)]
+        map: Option<PathBuf>,
+        /// Explicitly allow streaming to this pinned Twinkly controller
+        #[arg(long,requires_all=["map","allow"])]
+        device: Option<PathBuf>,
+        /// Trusted local project to compile and permit for playback; repeat as needed
+        #[arg(long)]
+        allow: Vec<PathBuf>,
+        #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=60))]
+        fps: u32,
+    },
+}
+impl Server {
+    pub fn run(self) -> Result<Value> {
+        match self {
+            Self::Init { state, listen } => connect::init(&state, listen),
+            Self::Invite { state, role, out } => connect::invite(&state, role, &out),
+            Self::Revoke { state, id } => connect::revoke(&state, &id),
+            Self::Run {
+                state,
+                map,
+                device,
+                allow,
+                fps,
+            } => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let signal = stop.clone();
+                ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+                connect::run(
+                    Settings {
+                        state,
+                        map,
+                        device,
+                        allow,
+                        fps,
+                    },
+                    stop,
+                )
+            }
+        }
+    }
+}
+#[derive(Subcommand)]
+pub enum Remote {
+    /// Read role, current session, output mode and approved revisions
+    Status,
+    /// List immutable revisions on the server
+    List,
+    /// Upload a project to the library without running it
+    Push { file: PathBuf },
+    /// Download a portable project to a new file
+    Pull {
+        revision: String,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Start an approved cycle on the exact server instance returned by status
+    Play {
+        revision: String,
+        #[arg(long)]
+        instance: String,
+    },
+    /// Stop a specific playback session
+    Stop { session: String },
+}
+impl Remote {
+    pub fn run(self, profile: &Path) -> Result<Value> {
+        let c = Client::open(profile)?;
+        match self {
+            Self::Status => c.status(),
+            Self::List => c.list(),
+            Self::Push { file } => c.push(&Project::parse(&bounded(&file)?)?),
+            Self::Pull { revision, out } => {
+                let project = c.pull(&revision)?;
+                save(&out, &project.canonical()?)?;
+                Ok(json!({"ok":true,"revision":revision,"project":out}))
+            }
+            Self::Play { revision, instance } => c.play(&revision, &instance),
+            Self::Stop { session } => c.stop(&session),
+        }
+    }
+}

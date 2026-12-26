@@ -28,6 +28,39 @@ fn at(t: Duration, fps: u64) -> u64 {
     t.as_secs() * fps + u64::from(t.subsec_nanos()) * fps / 1_000_000_000
 }
 
+/// Loop a frozen, operator-approved cycle without polling the filesystem.
+pub fn play_frozen(
+    data: &[u8],
+    stride: usize,
+    fps: u32,
+    stop: &AtomicBool,
+    mut send: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        (1..=60).contains(&fps)
+            && stride > 0
+            && !data.is_empty()
+            && data.len().is_multiple_of(stride),
+        "invalid frozen cycle"
+    );
+    let fps = u64::from(fps);
+    let start = Instant::now();
+    let mut slot = 0;
+    while !stop.load(Relaxed) {
+        let now = start.elapsed();
+        let due = deadline(slot, fps);
+        if now < due {
+            thread::sleep((due - now).min(Duration::from_millis(20)));
+            continue;
+        }
+        slot = slot.max(at(now, fps));
+        let pos = (slot % (data.len() / stride) as u64) as usize * stride;
+        send(&data[pos..pos + stride])?;
+        slot += 1;
+    }
+    Ok(())
+}
+
 /// The producer must reclaim the previous allocation before staging another.
 /// No shader invocation, file reads, HTTP or cycle deallocation in the pump.
 pub fn play(

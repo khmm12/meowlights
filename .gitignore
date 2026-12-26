@@ -1,5 +1,8 @@
 /target/
 .meowlights/
+.meowlights-server/
+*.meow-invite
+*.meow-profile
 /local/
 /dist/
 *.wasm

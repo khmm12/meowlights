@@ -2,13 +2,13 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::f64::consts::TAU;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Coord {
     x: f64,
     y: f64,
     z: Option<f64>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Capture {
     source: String,
     synthesized: bool,
@@ -21,6 +21,11 @@ pub struct Layout {
     pub(crate) wire: Vec<usize>,
 }
 impl Layout {
+    /// Retain the input values and LED order. Never forward unrelated profile fields.
+    pub fn geometry_only(json: &[u8]) -> Result<Vec<u8>> {
+        let capture: Capture = serde_json::from_slice(json)?;
+        Ok(serde_json::to_vec(&capture)?)
+    }
     pub fn parse(json: &[u8]) -> Result<Self> {
         let c: Capture = serde_json::from_slice(json)?;
         ensure!(

@@ -1,0 +1,38 @@
+//! Private, opt-in HTTPS API. No arbitrary remote commands, paths or compilation.
+mod auth;
+mod client;
+mod player;
+mod server;
+use anyhow::{Result, ensure};
+pub use auth::{Role, init, invite, revoke};
+pub use client::{Client, pair};
+use serde::{Deserialize, Serialize};
+pub use server::{Settings, run};
+use std::net::SocketAddrV4;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    listen: SocketAddrV4,
+    certificate: String,
+}
+fn private(addr: SocketAddrV4) -> Result<()> {
+    let ip = addr.ip();
+    ensure!(
+        addr.port() != 0
+            && (ip.is_loopback()
+                || ip.is_private()
+                || matches!(ip.octets(), [100, 64..=127, _, _])),
+        "expected a loopback, private or tailnet IPv4 address and fixed port"
+    );
+    Ok(())
+}
+fn valid(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+fn provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

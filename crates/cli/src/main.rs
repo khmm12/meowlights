@@ -1,4 +1,5 @@
 mod author;
+mod connected;
 mod export;
 mod library;
 mod show;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 #[command(
     name = "meowlights",
     version,
-    about = "Spatial RGBW effects • offline unless --device is explicitly requested"
+    about = "Spatial RGBW effects • offline by default; private HTTPS is opt-in"
 )]
 struct Cli {
     #[arg(
@@ -29,10 +30,31 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Offline Agent Kit over stdio. Stdout is reserved for MCP.
+    /// Manage a private HTTPS library and its local trust policy
+    Server {
+        #[command(subcommand)]
+        command: connected::Server,
+    },
+    /// Exchange a private invitation file for a local profile
+    Pair {
+        invite: PathBuf,
+        #[arg(long)]
+        profile: PathBuf,
+    },
+    /// Access a paired server over private HTTPS
+    Remote {
+        #[arg(long)]
+        profile: PathBuf,
+        #[command(subcommand)]
+        command: connected::Remote,
+    },
+    /// Agent Kit over stdio. Offline unless --profile is supplied.
     Mcp {
         #[arg(long, default_value = ".meowlights")]
         workspace: PathBuf,
+        /// Pair first. Use the paired server geometry instead of a local map.
+        #[arg(long, conflicts_with = "map")]
+        profile: Option<PathBuf>,
         /// Pin one saved map instead of the simulated spruce
         #[arg(long)]
         map: Option<PathBuf>,
@@ -138,10 +160,20 @@ fn main() {
         }
         e.exit()
     });
-    if let Action::Mcp { workspace, map } = cli.command {
-        let result = Target::open(map.as_deref())
-            .and_then(|target| Workspace::open(&workspace, target))
-            .and_then(meowlights_mcp::serve);
+    if let Action::Mcp {
+        workspace,
+        map,
+        profile,
+    } = cli.command
+    {
+        let result = if let Some(path) = profile {
+            meowlights_connect::Client::open(&path)
+                .and_then(|c| meowlights_mcp::connected(&workspace, c))
+        } else {
+            Target::open(map.as_deref())
+                .and_then(|target| Workspace::open(&workspace, target))
+                .and_then(meowlights_mcp::serve)
+        };
         if let Err(e) = result {
             eprintln!("meowlights: {e:#}");
             std::process::exit(1)
@@ -164,6 +196,9 @@ fn main() {
 }
 fn run(cmd: Action) -> Result<Value> {
     match cmd {
+        Action::Server { command } => command.run(),
+        Action::Pair { invite, profile } => meowlights_connect::pair(&invite, &profile),
+        Action::Remote { profile, command } => command.run(&profile),
         Action::Mcp { .. } => unreachable!("stdio handled separately"),
         Action::Project {
             file,

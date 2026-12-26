@@ -90,7 +90,7 @@ impl Project {
             .map(|(k, v)| Ok((k.clone(), decode(k, v)?)))
             .collect()
     }
-    fn canonical(&self) -> Result<Vec<u8>> {
+    pub fn canonical(&self) -> Result<Vec<u8>> {
         let assets = self.assets()?;
         if let Some(score) = &self.playlist {
             Snapshot::from_assets(score, &assets)?;
@@ -198,6 +198,27 @@ impl Workspace {
     }
     fn path(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.meow.json"))
+    }
+    /// List immutable IDs only. Integrity is checked on every load.
+    pub fn revisions(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".meow.json"))
+                && id.len() == 64
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
     }
     pub fn load(&self, id: &str) -> Result<Project> {
         ensure!(

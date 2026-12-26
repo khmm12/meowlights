@@ -42,10 +42,13 @@ pub fn layout(path: Option<&Path>) -> Result<(Layout, Value)> {
         Some(p) => bounded(p)?,
         None => DEMO.to_vec(),
     };
-    let layout = Layout::parse(&bytes)?;
+    parse_map(&bytes, path.is_none() || bytes == DEMO)
+}
+fn parse_map(bytes: &[u8], simulated: bool) -> Result<(Layout, Value)> {
+    let layout = Layout::parse(bytes)?;
     let report = json!({
-        "ok":true, "map_sha256":digest(&bytes),
-        "simulated":path.is_none() || bytes==DEMO,
+        "ok":true, "map_sha256":digest(bytes),
+        "simulated":simulated,
         "surface":if layout.volume(){"3d"}else{"2d"},
         "leds":layout.leds(), "sites":layout.sites().len()
     });
@@ -57,6 +60,11 @@ pub struct Target {
     pub info: Value,
 }
 impl Target {
+    pub fn from_capture(bytes: &[u8], simulated: bool) -> Result<Self> {
+        let (map, info) = parse_map(bytes, simulated)?;
+        ensure!(map.leds() <= 4096, "offline limit: 4096 LEDs");
+        Ok(Self { map, info })
+    }
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let (map, info) = layout(path)?;
         ensure!(map.leds() <= 4096, "offline limit: 4096 LEDs");
