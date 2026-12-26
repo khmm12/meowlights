@@ -1,4 +1,5 @@
 /target/
+.meowlights/
 /local/
 /dist/
 *.wasm

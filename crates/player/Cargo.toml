@@ -9,5 +9,6 @@ repository.workspace = true
 anyhow.workspace = true
 meowlights-core = {path = "../core"}
 serde.workspace = true
+schemars = "1"
 serde_json.workspace = true
 sha2.workspace = true

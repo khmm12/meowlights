@@ -3,7 +3,7 @@ mod playback;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, arrival};
 pub use playback::{Stats, play};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -12,14 +12,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Score {
+pub struct Score {
     #[serde(default)]
     fade_ms: u32,
     scenes: Vec<Scene>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Scene {
     file: PathBuf,
@@ -28,13 +28,35 @@ struct Scene {
     seed: u32,
     transition: Option<Transition>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Transition {
     file: PathBuf,
     feather: f64,
 }
 
+impl Score {
+    pub fn seconds(&self) -> u64 {
+        self.scenes.iter().map(|s| u64::from(s.seconds)).sum()
+    }
+    fn check_project_names(&self) -> Result<()> {
+        for scene in &self.scenes {
+            let check = |p: &Path, mask: bool| -> Result<()> {
+                let key = p.to_str().context("invalid name")?;
+                ensure!(
+                    !key.contains(['/', '\\']) && key.ends_with(".mask.wasm") == mask,
+                    "expected a flat effect name or .mask.wasm transition"
+                );
+                Ok(())
+            };
+            check(&scene.file, false)?;
+            if let Some(t) = &scene.transition {
+                check(&t.file, true)?;
+            }
+        }
+        Ok(())
+    }
+}
 /// The exact bytes hashed are the bytes compiled, even if a file is replaced.
 pub struct Snapshot {
     score: Score,
@@ -56,9 +78,26 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 impl Snapshot {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut hash = Sha256::new();
         let raw = read(path, 256 * 1024)?;
-        let score: Score = serde_json::from_slice(&raw).context("invalid score")?;
+        let base = path.parent().context("missing score directory")?;
+        Self::resolve(&raw, |name, limit| read(&base.join(name), limit))
+    }
+    /// Portable projects supply all bytes in memory. Never fall back to disk.
+    pub fn from_assets(score: &Score, assets: &BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        score.check_project_names()?;
+        Self::resolve(&serde_json::to_vec(score)?, |name, limit| {
+            let key = name.to_str().context("invalid asset name")?;
+            let asset = assets
+                .get(key)
+                .with_context(|| format!("missing asset: {key}"))?;
+            ensure!(asset.len() <= limit, "asset budget exceeded");
+            Ok(asset.clone())
+        })
+    }
+    fn resolve(raw: &[u8], load: impl Fn(&Path, usize) -> Result<Vec<u8>>) -> Result<Self> {
+        ensure!(raw.len() <= 256 * 1024, "score budget exceeded");
+        let mut hash = Sha256::new();
+        let score: Score = serde_json::from_slice(raw).context("invalid score")?;
         hash.update((raw.len() as u64).to_le_bytes());
         hash.update(raw);
         ensure!(
@@ -67,7 +106,6 @@ impl Snapshot {
         );
         let mut assets = BTreeMap::new();
         let mut budget = 32 << 20;
-        let base = path.parent().context("missing score directory")?;
         for scene in &score.scenes {
             ensure!(
                 (1..=3600).contains(&scene.seconds) && score.fade_ms <= scene.seconds * 1000,
@@ -83,7 +121,7 @@ impl Snapshot {
             {
                 ensure!(name.is_relative(), "expected a score-relative path");
                 if !assets.contains_key(name) {
-                    let bytes = read(&base.join(name), budget.min(8 << 20))?;
+                    let bytes = load(name, budget.min(8 << 20))?;
                     budget -= bytes.len();
                     hash.update((bytes.len() as u64).to_le_bytes());
                     hash.update(&bytes);
@@ -106,7 +144,7 @@ impl Snapshot {
             "expected 1..60 fps and at most 4096 LEDs"
         );
         let scenes = &self.score.scenes;
-        let seconds: u64 = scenes.iter().map(|s| u64::from(s.seconds)).sum();
+        let seconds = self.score.seconds();
         let stride = map.leds() * 4;
         let bytes = seconds * u64::from(fps) * stride as u64;
         ensure!(
@@ -200,6 +238,9 @@ pub struct Cycle {
     id: [u8; 32],
 }
 impl Cycle {
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }

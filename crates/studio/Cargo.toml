@@ -1,0 +1,18 @@
+[package]
+name = "meowlights-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars = "1"
+base64 = "0.22"
+meowlights-core = {path = "../core"}
+meowlights-player = {path = "../player"}
+sha2.workspace = true
+tempfile = "3"
+jpeg-encoder = "0.6"

@@ -12,10 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+meowlights-studio = {path = "../studio"}
+meowlights-mcp = {path = "../mcp"}
 meowlights-core = {path = "../core"}
 serde_json.workspace = true
 clap = {version = "4", features = ["derive"]}
-sha2.workspace = true
 meowlights-player = {path = "../player"}
 meowlights-twinkly = {path = "../twinkly"}
 ctrlc = {version = "3", features = ["termination"]}

@@ -2,19 +2,14 @@ mod author;
 mod export;
 mod library;
 mod show;
-mod video;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use meowlights_core::{Layout, Renderer, Timeline};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::{Path, PathBuf},
+use meowlights_core::Timeline;
+use meowlights_studio::{
+    DEMO, Project, Target, Workspace, bounded, digest, layout, parent, save, video,
 };
-use tempfile::NamedTempFile;
-const DEMO: &[u8] = include_bytes!("../../../examples/spruce.json");
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +29,38 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Offline Agent Kit over stdio. Stdout is reserved for MCP.
+    Mcp {
+        #[arg(long, default_value = ".meowlights")]
+        workspace: PathBuf,
+        /// Pin one saved map instead of the simulated spruce
+        #[arg(long)]
+        map: Option<PathBuf>,
+    },
+    /// Render a standalone v1 project, or import it into an agent workspace
+    Project {
+        file: PathBuf,
+        #[arg(long)]
+        map: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Render a named asset instead of the complete playlist
+        #[arg(long)]
+        effect: Option<String>,
+        #[arg(long, requires = "effect")]
+        seconds: Option<u32>,
+        #[arg(long, requires = "effect")]
+        seed: Option<u32>,
+        #[arg(long)]
+        preview: Option<PathBuf>,
+        #[arg(long)]
+        sheet: Option<PathBuf>,
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Save an immutable revision without rendering it
+        #[arg(long,conflicts_with_all=["preview","sheet","export","effect"])]
+        import_into: Option<PathBuf>,
+    },
     /// Autonomous movies and playlists (plan first, explicit apply only)
     Library {
         #[command(subcommand)]
@@ -111,6 +138,16 @@ fn main() {
         }
         e.exit()
     });
+    if let Action::Mcp { workspace, map } = cli.command {
+        let result = Target::open(map.as_deref())
+            .and_then(|target| Workspace::open(&workspace, target))
+            .and_then(meowlights_mcp::serve);
+        if let Err(e) = result {
+            eprintln!("meowlights: {e:#}");
+            std::process::exit(1)
+        }
+        return;
+    }
     let result = run(cli.command);
     let failed = result.is_err();
     let info = result.unwrap_or_else(|e| json!({"ok":false,"error":format!("{e:#}")}));
@@ -125,45 +162,53 @@ fn main() {
         std::process::exit(1)
     }
 }
-fn bounded(path: &Path) -> Result<Vec<u8>> {
-    const LIMIT: usize = 8 << 20;
-    let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    ensure!(f.metadata()?.is_file(), "expected a regular file");
-    let mut data = Vec::new();
-    f.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
-    ensure!(data.len() <= LIMIT, "input exceeds 8 MiB");
-    Ok(data)
-}
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-fn save(path: &Path, data: &[u8]) -> Result<()> {
-    let mut file = NamedTempFile::new_in(parent(path))?;
-    file.write_all(data)?;
-    file.persist_noclobber(path)?;
-    Ok(())
-}
-fn digest(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
-fn layout(path: Option<&Path>) -> Result<(Layout, Value)> {
-    let bytes = match path {
-        Some(p) => bounded(p)?,
-        None => DEMO.to_vec(),
-    };
-    let layout = Layout::parse(&bytes)?;
-    let report = json!({
-        "ok":true, "map_sha256":digest(&bytes),
-        "simulated":path.is_none() || bytes==DEMO,
-        "surface":if layout.volume(){"3d"}else{"2d"},
-        "leds":layout.leds(), "sites":layout.sites().len()
-    });
-    Ok((layout, report))
-}
 fn run(cmd: Action) -> Result<Value> {
     match cmd {
+        Action::Mcp { .. } => unreachable!("stdio handled separately"),
+        Action::Project {
+            file,
+            map,
+            fps,
+            effect,
+            seconds,
+            seed,
+            preview,
+            sheet,
+            export,
+            import_into,
+        } => {
+            let project = Project::parse(&bounded(&file)?)?;
+            let target = Target::open(map.as_deref())?;
+            if let Some(dir) = import_into {
+                let mut info = Workspace::open(&dir, target)?.store(&project)?;
+                info["ok"] = json!(true);
+                return Ok(info);
+            }
+            let mut outputs = std::collections::BTreeSet::new();
+            for path in preview.iter().chain(&sheet).chain(&export) {
+                ensure!(
+                    !path.try_exists()? && outputs.insert(path),
+                    "expected separate new output paths"
+                );
+            }
+            let render = project.render(
+                &target,
+                fps,
+                effect
+                    .as_deref()
+                    .map(|name| (name, seconds.unwrap_or(10), seed.unwrap_or(42))),
+            )?;
+            if let Some(p) = preview {
+                video::encode(&target.map, &render.data, fps, &p)?;
+            }
+            if let Some(p) = sheet {
+                save(&p, &video::sheet(&target.map, &render.data)?)?;
+            }
+            if let Some(p) = export {
+                export::write(&p, &render.info, &render.data, target.map.leds() * 4, fps)?;
+            }
+            Ok(render.info)
+        }
         Action::New {
             kind: Kind::Effect { name, lang },
         } => Ok(json!({"ok":true,"source":author::create(&name,lang)?})),
@@ -202,53 +247,13 @@ fn render(o: Options, video: bool, budget: Option<u32>) -> Result<Value> {
             time.frames()
         );
     }
-    let (layout, mut info) = layout(o.map.as_deref())?;
-    let size = layout.leds() * 4;
-    let bytes = size * time.frames() as usize;
-    ensure!(
-        bytes <= 64 << 20 && layout.leds() <= 4096,
-        "offline limit: 64 MiB or 4096 LEDs"
-    );
-    let code = bounded(&o.effect)?;
-    let (mut shader, engine) = Renderer::from_asset(&layout, &o.effect, &code)?;
-    if engine == "wasm" {
-        info["wasm_sha256"] = json!(digest(&code));
-    }
-    let mut data = Vec::with_capacity(bytes);
-    for us in time.timestamps() {
-        data.extend_from_slice(shader.sample(us, o.seed)?);
-    }
-    let mut ds: Vec<_> = data
-        .chunks_exact(size)
-        .enumerate()
-        .map(|(i, f)| {
-            let prev = if i == 0 { bytes - size } else { (i - 1) * size };
-            f.iter()
-                .zip(&data[prev..])
-                .map(|(x, y)| x.abs_diff(*y) as u64)
-                .sum::<u64>() as f64
-                / size as f64
-        })
-        .collect();
-    let seam = ds[0];
-    ds.sort_by(f64::total_cmp);
-    let median = ds[ds.len() / 2];
-    let motion = ds[ds.len() - 1] > 0.;
-    let periodic = shader.sample(u64::from(o.seconds) * 1_000_000, o.seed)? == &data[..size];
-    let fields = json!({
-        "format":"wrgb8", "abi":1, "fps":o.fps, "frames":time.frames(),
-        "seconds":o.seconds, "seed":o.seed, "wire_bytes":bytes,
-        "effect_sha256":digest(&code), "engine":engine, "wire_sha256":digest(&data), "motion":motion,
-        "median_delta":median, "seam_delta":seam, "endpoint_matches":periodic,
-        "check_loop":!motion || !periodic || seam>2.0_f64.max(median*4.)
-    });
-    if let (Value::Object(report), Value::Object(fields)) = (&mut info, fields) {
-        report.extend(fields);
-    }
+    let target = Target::open(o.map.as_deref())?;
+    let result = target.effect(&o.effect, &bounded(&o.effect)?, o.seconds, o.fps, o.seed)?;
+    let mut info = result.info;
     if video {
-        video::encode(&layout, &data, o.fps, &o.out)?;
+        video::encode(&target.map, &result.data, o.fps, &o.out)?;
     } else {
-        export::write(&o.out, &info, &data, size, o.fps)?;
+        export::write(&o.out, &info, &result.data, target.map.leds() * 4, o.fps)?;
     }
     info["output"] = json!(o.out);
     Ok(info)
