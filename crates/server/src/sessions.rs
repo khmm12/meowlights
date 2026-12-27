@@ -3,6 +3,7 @@ mod follow;
 mod timeline;
 use super::auth::random;
 use anyhow::{Context, Result, ensure};
+pub(crate) use follow::FollowLease;
 use meowlights_player::FrozenCycle;
 use meowlights_studio::{Render, Workspace};
 use meowlights_twinkly::{Connection, Controller, Sender};
@@ -30,6 +31,7 @@ pub(crate) struct Counters {
 
 pub(crate) struct Deck {
     pub library: Workspace,
+    pub follow: Option<meowlights_config::Follow>,
     pub device: Option<Vec<u8>>,
     pub approved: BTreeMap<String, Render>,
     pub instance: String,
@@ -93,7 +95,9 @@ impl Playback {
             })
         };
         let stream = |controller: &mut Connection<'_>| {
-            if deck.sync.is_some() {
+            if deck.follow == Some(meowlights_config::Follow::Rt) {
+                controller.follow_rt_sampled(map, first, &self.stop, |s| pump(Some(s)))
+            } else if deck.sync.is_some() {
                 controller.stream_sampled(map, first, &self.stop, |s| pump(Some(s)))
             } else {
                 controller.stream(map, first(), &self.stop, |s| pump(Some(s)))
@@ -182,7 +186,7 @@ impl Player {
         follow::seal_idle(players.iter().filter_map(|p| p.following.as_ref()))
     }
     // Called under the same mutex as start. Old snapshots cannot start again.
-    pub(crate) fn retire_if_idle(&mut self, owner: &mut Option<Controller>) -> Result<bool> {
+    pub(crate) fn retire_if_idle(&mut self, owner: &mut Option<FollowLease>) -> Result<bool> {
         if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
             self.finish();
         }
@@ -210,7 +214,7 @@ impl Player {
         if let Some(follower) = self.following.take()
             && let Err(e) = follower.close()
         {
-            eprintln!("playlist follower failed: {e:#}");
+            eprintln!("controller follower failed: {e:#}");
             self.failed = true;
         }
         self.finish();

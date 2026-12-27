@@ -66,7 +66,7 @@ impl Files {
         // A server-side edit cannot loosen policy, change listeners/clocks,
         // or silently introduce newly edited executable code into an auto-show.
         let changed_code =
-            root.devices.values().any(|b| b.follow_playlist) && tree.code_hash() != self.code;
+            root.devices.values().any(|b| b.follow().is_some()) && tree.code_hash() != self.code;
         let restart = root.server != self.startup || groups(&root) != self.groups || changed_code;
         self.restart.store(restart, Ordering::Release);
         ensure!(
@@ -142,7 +142,7 @@ impl Managed {
                 Some(old)
                     if b.sync.is_none()
                         && old.config == device
-                        && old.output.follow_playlist == b.follow_playlist
+                        && old.output.deck.follow == b.follow()
                         && old.output.deck.approved.keys().next() == track.map(|t| &t.revision) =>
                 {
                     old.clone()
@@ -160,21 +160,14 @@ impl Managed {
                         .as_ref()
                         .map(|g| clocks.entry(g.clone()).or_default().clone());
                     let deck = Deck {
+                        follow: b.follow(),
                         library,
                         device: Some(device.pin()?),
                         approved: BTreeMap::new(),
                         sync,
                         instance: auth::random()?,
                     };
-                    Entry::freeze(
-                        id,
-                        &device,
-                        geometry,
-                        deck,
-                        render,
-                        b.follow_playlist,
-                        b.sync.clone(),
-                    )?
+                    Entry::freeze(id, &device, geometry, deck, render, b.sync.clone())?
                 }
             };
             for show in entry.output.deck.approved.values() {
@@ -193,7 +186,7 @@ impl Managed {
                 current.get(id).is_some_and(|old| {
                     let a = &next[id];
                     old.config == a.config
-                        && old.output.follow_playlist == a.output.follow_playlist
+                        && old.output.deck.follow == a.output.deck.follow
                         && old
                             .output
                             .deck

@@ -40,6 +40,18 @@ def wait_for(description, check, timeout=9):
 
 
 class WatchController(Controller):
+    def handle_request(self):
+        s = self.server
+        assert isinstance(s, WatchServer)
+        path = self.path.removeprefix("/xled/v1/")
+        if self.command == "GET" and (path == "playlist" or path.startswith("playlist/")):
+            s.playlist_reads.append(path)
+        if self.command == "POST" and path == "led/rt/frame" and s.first is None:
+            s.udp_before_bootstrap = bool(s.frames)
+        super().handle_request()
+
+    do_GET = do_POST = handle_request
+
     def read_mode(self, s):
         if s.case == "offline_preflight" and s.maps >= 2:
             return self.reply(503)
@@ -78,6 +90,8 @@ class WatchServer(HTTPServer):
         self.contacts = 0
         self.writes: list[str] = []
         self.frames: list[tuple[int, bytes]] = []
+        self.playlist_reads: list[str] = []
+        self.udp_before_bootstrap = False
         self.errors: list[str] = []
         self.mode_reads: list[str] = []
         self.faults: list[int] = []

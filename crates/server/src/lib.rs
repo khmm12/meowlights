@@ -64,7 +64,6 @@ struct Output {
     geometry: Vec<u8>,
     deck: Arc<Deck>,
     player: Mutex<Player>,
-    follow_playlist: bool,
 }
 impl Output {
     fn status(&self, role: Role) -> Value {
@@ -72,6 +71,9 @@ impl Output {
         if let Some(id) = &self.id {
             status["id"] = json!(id);
             status["sync"] = json!(self.sync);
+        }
+        if self.deck.follow == Some(meowlights_config::Follow::Rt) {
+            status["follow_rt"] = json!(true);
         }
         status["role"] = json!(role);
         status["instance"] = json!(self.deck.instance);
@@ -132,7 +134,7 @@ impl Service {
     fn follow(&self) -> Result<()> {
         // Pre-acquire all local leases before the first worker may log in.
         let mut owners = Vec::new();
-        for output in self.outputs.iter().filter(|o| o.follow_playlist) {
+        for output in self.outputs.iter().filter(|o| o.deck.follow.is_some()) {
             let deck = &output.deck;
             let revision = deck.approved.keys().next().context("missing local show")?;
             let pin = deck.device.as_deref().context("missing device")?;
@@ -143,11 +145,11 @@ impl Service {
             ));
         }
         for (output, revision, owner) in owners {
-            output
-                .player
-                .lock()
-                .unwrap()
-                .follow(output.deck.clone(), revision.clone(), owner)?;
+            output.player.lock().unwrap().follow(
+                output.deck.clone(),
+                revision.clone(),
+                owner.into(),
+            )?;
         }
         Ok(())
     }

@@ -71,6 +71,7 @@ def sandbox():
         root = Path(td)
         os.environ["HOME"] = os.environ["USERPROFILE"] = td
         os.environ["XDG_STATE_HOME"] = str(root / "xdg")
+        os.environ["MEOWLIGHTS_DATA_DIR"] = str(root / "data")
         with socket.socket() as sock:
             sock.bind((LOOPBACK, 0))
             listen = f"{LOOPBACK}:{sock.getsockname()[1]}"
@@ -178,6 +179,18 @@ def local(cli, path):
     score = root / "playlists/winter.yaml"
     original = path.read_text()
     run("check")
+    rt = original.replace(
+        "follow_playlist: false", "follow_playlist: false\n    follow_rt: true"
+    )
+    path.write_text(rt)
+    run("check")
+    for bad in (
+        rt.replace("follow_playlist: false", "follow_playlist: true"),
+        rt.replace("    playlist: winter  # leave this here\n", ""),
+    ):
+        path.write_text(bad)
+        run("check", bad=True)
+    path.write_text(original)
     render(cli, path)
     for bad in (
         WINTER.replace("effect: red", "effect: ../effects/red"),
@@ -231,6 +244,7 @@ def connected(cli, path):
     opts = ("--config", path)
     cli.admin("init", *opts, "--tls")
     cli.admin("run", *opts, "--manage-devices", bad=True)
+    cli.admin("run", *opts, "--follow-playlist", bad=True)
     cli.admin("run", *opts, "--fps", "24", bad=True)
     cli.admin("run", *opts, "--metrics", bad=True)
 
@@ -472,7 +486,107 @@ def reloads(cli, path, s, config, assign):
     print("PASS lossless assignment, active session preserved, idle swap and stale instance")
 
 
+def follow_rt(cli, path):
+    path.write_text(
+        path.read_text()
+        .replace("playlist: winter", "playlist: summer")
+        .replace("follow_playlist: false", "follow_rt: true")
+    )
+    opts = ("--config", path)
+    cli.admin("init", *opts, "--tls")
+    with controller(cli.root, "success") as (s, pin):
+        with broadcast(pin) as fixture:
+            cli.run("device", "add", "fixture", "--id", "fir", "--state", cli.state, *fixture)
+        reads = list(s.playlist_reads)  # Enrollment is not part of following.
+        assert not s.writes and not s.frames
+
+        def target(*args):
+            return cli.remote("--target", "fir", *args)
+
+        def at(state):
+            report = target("status")
+            assert report["following"] is True and report["follow_rt"] is True, report
+            return report if report["state"] == state else None
+
+        def idle(mode, polls=2):
+            wait_for(f"idle in {mode}", lambda: at("idle"))
+            start = len(s.mode_reads)
+            # Use a fresh poll as a barrier before sampling the UDP receiver.
+            wait_for(f"idle {mode} poll", lambda: s.mode_reads[start:].count(mode) >= 1)
+            frames = len(s.frames)
+            wait_for(
+                f"continued {mode} polls", lambda: s.mode_reads[start:].count(mode) >= polls
+            )
+            assert at("idle") and len(s.frames) == frames
+            assert s.mode_reads[-1] == s.mode == mode
+
+        def playing(start, starts):
+            active = wait_for("RT follower playing", lambda: at("playing"))
+            assert active["controller_mode"] == s.mode_reads[-1] == "rt"
+            wait_for("RT UDP frames", lambda: len(s.frames) >= start + 3)
+            wire = bytes([8, 0, 40, 120]) * len(layout["coordinates"])
+            assert not s.udp_before_bootstrap and s.first == wire
+            assert all(frame == wire for _, frame in s.frames[start:])
+            assert s.writes == ["led/rt/frame"] * starts, s.writes
+            current = at("playing")
+            assert current and current["session"] == active["session"]
+            return active["session"]
+
+        s.mode = "rt"
+        with cli.server(*opts):
+            startup = playing(0, 1)
+            observe(s, "movie")
+            idle("movie")
+            observe(s, "off")
+            idle("off")
+            observe(s, "playlist")
+            idle("playlist", polls=9)  # Beyond the legacy playlist stability interval.
+            assert s.writes == ["led/rt/frame"]
+
+            frames = len(s.frames)
+            observe(s, "rt")
+            later = playing(frames, 2)
+            assert later != startup
+            instance = target("status")["instance"]
+            summer = path.parent / "playlists/summer.yaml"
+            summer.write_text(summer.read_text().replace("1s", "2s"))
+            wait_for(
+                "pending RT replacement",
+                lambda: cli.remote("status")["config"]["pending"] == ["fir"],
+            )
+            target("stop", later)
+            wait_for("new RT worker", lambda: target("status")["instance"] != instance)
+            idle("rt")
+            assert s.writes == ["led/rt/frame"] * 2
+
+            observe(s, "off")
+            idle("off")
+            frames = len(s.frames)
+            observe(s, "rt")
+            assert playing(frames, 3) not in (startup, later)
+        assert (s.mode, s.position) == ("rt", 1)
+        assert s.writes == ["led/rt/frame"] * 3 and s.playlist_reads == reads
+        print(
+            "PASS follow_rt startup, manual exit, no playlist takeover, exact stop and shutdown"
+        )
+
+        s.layout = {**layout, "coordinates": layout["coordinates"][::-1]}
+        baseline = (s.maps, len(s.writes), len(s.frames))
+        with cli.server(*opts, pair=False):
+            wait_for(
+                "RT preflight layout mismatch",
+                lambda: s.maps > baseline[0]
+                and b"ordered layout mismatch" in (cli.root / "server.log").read_bytes(),
+            )
+            idle("rt")
+        assert (s.mode, s.position) == ("rt", 1)
+        assert (len(s.writes), len(s.frames)) == baseline[1:] and s.playlist_reads == reads
+        print("PASS follow_rt fails closed on a preflight layout mismatch")
+
+
 if __name__ == "__main__":
     with sandbox() as (cli, path):
         local(cli, path)
         connected(cli, path)
+    with sandbox() as (cli, path):
+        follow_rt(cli, path)

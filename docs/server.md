@@ -94,6 +94,24 @@ Home Assistant can invalidate the session as it turns the lights on. After a sin
 
 If the original playlist selection cannot be restored, `state: failed` and `meowlights_failed 1` remain visible while waiting, even if the mode reads `playlist`. Check the selection manually. The server does not retry the write and exits with an error on shutdown unless a new session takes over or confirms restoration.
 
+### follow_rt
+
+With [`follow_rt: true`](config.md#choose-an-automatic-playback-policy), MeowLights starts the assigned playlist if the controller is already in `rt` at startup or enters `rt` later. Before sending frames, it checks the controller against the enrolled pin, including identity, firmware and map. Use only one RT sender per device: `rt` does not identify the sender, and MeowLights cannot tell whether another sender is active.
+
+Leaving `rt` (including switching to `off`) ends the stream. MeowLights does not write or restore the controller mode or onboard playlist under this policy. The controller may leave `rt` on its own if it receives no frames.
+
+Status shows `following: true` and `follow_rt: true` even while idle. Stopping the exact session does not disable following: MeowLights waits until it sees a non-`rt` mode and then `rt` again. The `follow_playlist` policy still waits for its own `off` → stable `playlist` edge.
+
+Example Home Assistant action to select `rt` (replace the example entity with your controller's mode selector):
+
+```yaml
+action: select.select_option
+target:
+  entity_id: select.example_twinkly_mode
+data:
+  option: rt
+```
+
 ## Multiple devices, one library
 
 Stop the single player first. Reuse the state and profile above. [Relay](../examples/rig.json) runs without hardware: a gold ribbon crosses a synthetic curtain and spirals up the virtual fir. Both tracks are 12 seconds. To preview, use `show examples/relay-curtain.json --map examples/relay-grid.json --preview curtain.mp4` and `show examples/relay-fir.json --preview fir.mp4`.
@@ -121,7 +139,7 @@ The first two commands below work with any role. The last two require an **opera
 The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. This example uses host networking to avoid port publishing and binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. For offline use download `meowlights-<version>-docker-linux.tar` from the release. Load this dual-platform OCI archive with `docker load -i FILE` using Docker’s containerd image store.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.11.1
+image=ghcr.io/khmm12/meowlights:0.12.0
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \

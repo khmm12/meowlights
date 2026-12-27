@@ -132,6 +132,19 @@ impl std::fmt::Display for Yield {
 }
 impl std::error::Error for Yield {}
 
+fn check_cancelled(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Yield::Cancelled.into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RtOwnership {
+    Takeover,
+    External,
+}
+
 /// A mode poll cannot establish whether the original selection was restored.
 #[derive(Debug)]
 pub struct ReleaseFailed;
@@ -170,7 +183,7 @@ impl Connection<'_> {
             first.len() == self.0.target.count * 4,
             "wrong initial frame size"
         );
-        self.stream_inner(map, stop, || Ok(first), pump)
+        self.stream_inner(map, stop, || Ok(first), pump, RtOwnership::Takeover)
     }
 
     /// Sample the first frame after RT acquisition, immediately before sending it.
@@ -180,6 +193,29 @@ impl Connection<'_> {
         first: impl FnOnce() -> &'frame [u8],
         stop: &AtomicBool,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.stream_sampled_inner(map, first, stop, pump, RtOwnership::Takeover)
+    }
+
+    /// Stream while the controller is already in RT, without taking or restoring
+    /// its mode or playlist selection.
+    pub fn follow_rt_sampled<'frame, T>(
+        &mut self,
+        map: &Layout,
+        first: impl FnOnce() -> &'frame [u8],
+        stop: &AtomicBool,
+        pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.stream_sampled_inner(map, first, stop, pump, RtOwnership::External)
+    }
+
+    fn stream_sampled_inner<'frame, T>(
+        &mut self,
+        map: &Layout,
+        first: impl FnOnce() -> &'frame [u8],
+        stop: &AtomicBool,
+        pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+        ownership: RtOwnership,
     ) -> Result<T> {
         let stride = self.0.target.count * 4;
         self.stream_inner(
@@ -192,6 +228,7 @@ impl Connection<'_> {
                 Ok(frame)
             },
             pump,
+            ownership,
         )
     }
 
@@ -201,6 +238,7 @@ impl Connection<'_> {
         stop: &AtomicBool,
         first: impl FnOnce() -> Result<&'frame [u8]>,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
+        ownership: RtOwnership,
     ) -> Result<T> {
         let control = &mut self.0;
         let pin = control.target;
@@ -212,18 +250,40 @@ impl Connection<'_> {
             token: control.token,
             stride: pin.count * 4,
         };
-        let prior = control.preflight(map, stop)?;
-        // A rejected acquisition is not a lease on some other sender's RT mode.
-        control
-            .set("rt")
-            .map_err(|e| e.context("RT takeover not acknowledged; check controller mode"))?;
-        let result = (|| {
+        let external = matches!(ownership, RtOwnership::External);
+        let start = |control: &mut Control<'_>| {
             control.require("rt")?;
-            if stop.load(Ordering::Acquire) {
-                return Err(Yield::Cancelled.into());
+            check_cancelled(stop)?;
+            let frame = first()?;
+            if external {
+                // Sampling can take time; recheck external mode on the same
+                // authenticated session before writing anything to the LEDs.
+                check_cancelled(stop)?;
+                control.require("rt")?;
+                check_cancelled(stop)?;
             }
-            control.first(first()?)?;
+            control.first(frame)
+        };
+        let (prior, first_ack) = match ownership {
+            RtOwnership::Takeover => {
+                let prior = control.preflight(map, stop)?;
+                // A rejected acquisition is not a lease on some other sender's RT mode.
+                control.set("rt").map_err(|e| {
+                    e.context("RT takeover not acknowledged; check controller mode")
+                })?;
+                (Some(prior), start(control))
+            }
+            RtOwnership::External => (None, control.start_follow_rt(map, stop, start)),
+        };
+        let result = (|| {
+            first_ack?;
+            if external {
+                check_cancelled(stop)?;
+            }
             control.require("rt")?;
+            if external {
+                check_cancelled(stop)?;
+            }
             eprintln!("rt verified; first frame acknowledged");
             let done = AtomicBool::new(false);
             thread::scope(|inner| {
@@ -255,6 +315,9 @@ impl Connection<'_> {
                 combine(result, monitor)
             })
         })();
+        let Some(prior) = prior else {
+            return result;
+        };
         // Once we observe another mode we never reacquire it, even if it flips
         // back to RT before the worker has finished shutting down.
         if matches!(

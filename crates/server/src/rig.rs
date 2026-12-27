@@ -196,6 +196,7 @@ impl Track {
         };
         let deck = Arc::new(Deck {
             sync: clock,
+            follow: follow_playlist.then_some(meowlights_config::Follow::Playlist),
             library,
             approved,
             device,
@@ -206,7 +207,6 @@ impl Track {
             sync,
             geometry,
             deck,
-            follow_playlist,
             player: Mutex::new(Player::default()),
         })
     }

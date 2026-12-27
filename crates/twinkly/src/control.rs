@@ -1,5 +1,5 @@
 //! One HTTP owner. Only reads retry on 401. Never expose response bodies or tokens.
-use super::{Target, Yield};
+use super::{RtOwnership, Target, Yield, check_cancelled};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_core::Layout;
@@ -279,39 +279,72 @@ impl<'a> Control<'a> {
         Ok(p["entries"].clone())
     }
     pub fn preflight(&mut self, map: &Layout, stop: &AtomicBool) -> Result<Fallback> {
-        let check = || {
-            if stop.load(Ordering::Acquire) {
-                Err(Yield::Cancelled)
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
-        self.identity()?;
-        check()?;
-        if self.header.is_empty() {
-            self.login()?;
-        }
-        self.require("playlist")?;
-        check()?;
-        self.check_map(map)?;
-        check()?;
+        self.verify_preflight(map, stop, RtOwnership::Takeover)?;
         let entries = self.playlist()?;
         let current = self.get("playlist/current")?;
         let prior = Fallback::new(entries, &current)?;
-        check()?;
+        check_cancelled(stop)?;
         self.require("playlist")?;
-        check()?;
+        check_cancelled(stop)?;
         // After preflight the RT monitor may rotate the UDP token in place.
         self.refresh_on_expiry = true;
         Ok(prior)
     }
+
+    pub(super) fn start_follow_rt(
+        &mut self,
+        map: &Layout,
+        stop: &AtomicBool,
+        start: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        // A session break invalidates permission to follow observed RT. Only
+        // after the first frame is acknowledged may the monitor refresh it.
+        let refresh = std::mem::replace(&mut self.refresh_on_expiry, false);
+        let result = self
+            .verify_preflight(map, stop, RtOwnership::External)
+            .and_then(|()| start(self));
+        self.refresh_on_expiry = result.is_ok() || refresh;
+        result
+    }
+
+    fn verify_preflight(
+        &mut self,
+        map: &Layout,
+        stop: &AtomicBool,
+        ownership: RtOwnership,
+    ) -> Result<()> {
+        let (expected, map_stop) = match ownership {
+            RtOwnership::Takeover => ("playlist", None),
+            RtOwnership::External => ("rt", Some(stop)),
+        };
+        check_cancelled(stop)?;
+        self.identity()?;
+        check_cancelled(stop)?;
+        if self.header.is_empty() {
+            self.login()?;
+        }
+        if map_stop.is_some() {
+            check_cancelled(stop)?;
+        }
+        self.require(expected)?;
+        check_cancelled(stop)?;
+        self.verify_map(map, map_stop)?;
+        check_cancelled(stop)
+    }
+
     pub fn check_map(&mut self, map: &Layout) -> Result<()> {
+        self.verify_map(map, None)
+    }
+
+    fn verify_map(&mut self, map: &Layout, stop: Option<&AtomicBool>) -> Result<()> {
         ensure!(
             self.get("fw/version")?["version"] == self.target.fw,
             "firmware mismatch"
         );
         for _ in 0..2 {
+            if let Some(stop) = stop {
+                check_cancelled(stop)?;
+            }
             let live = Layout::parse(&serde_json::to_vec(&self.get("led/layout/full")?)?)?;
             ensure!(
                 live.volume() == map.volume() && live.physical_points().eq(map.physical_points()),

@@ -201,11 +201,11 @@ impl Managed {
             // Reserve a new lease before retiring a working output. For the
             // same UID the old follower hands its lease directly to the new one.
             let transfer = old.is_some_and(|o| {
-                o.output.follow_playlist && o.config.same_controller(&entry.config)
+                o.output.deck.follow.is_some() && o.config.same_controller(&entry.config)
             });
             let deck = &entry.output.deck;
             let mut owner = None;
-            if entry.output.follow_playlist && !transfer {
+            if entry.output.deck.follow.is_some() && !transfer {
                 let Ok(held) = Controller::acquire(
                     deck.device.as_deref().expect("managed pin"),
                     &deck.library.target.map,
@@ -227,7 +227,7 @@ impl Managed {
             if svc.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            if entry.output.follow_playlist
+            if entry.output.deck.follow.is_some()
                 && let Err(e) = entry.start_follower(owner, previous)
             {
                 eprintln!("could not start follower for {id}: {e:#}");
@@ -242,15 +242,19 @@ impl Entry {
     fn start_follower(
         &self,
         owner: Option<Controller>,
-        previous: Option<Controller>,
+        previous: Option<crate::sessions::FollowLease>,
     ) -> Result<()> {
         let deck = &self.output.deck;
         let owner = match owner {
-            Some(owner) => owner,
-            None => previous.context("missing owner")?.rebind(
-                deck.device.as_deref().context("missing pin")?,
-                &deck.library.target.map,
-            )?,
+            Some(owner) => owner.into(),
+            None => {
+                let mut lease = previous.context("missing owner")?;
+                lease.controller = lease.controller.rebind(
+                    deck.device.as_deref().context("missing pin")?,
+                    &deck.library.target.map,
+                )?;
+                lease
+            }
         };
         let revision = deck.approved.keys().next().context("missing show")?;
         self.output
@@ -266,12 +270,15 @@ impl Entry {
         let render = config.render(&library, svc.fps)?;
         let deck = Deck {
             sync: None,
+            follow: config
+                .following()
+                .then_some(meowlights_config::Follow::Playlist),
             library,
             approved: BTreeMap::new(),
             device: Some(config.pin()?),
             instance: auth::random()?,
         };
-        Self::freeze(id, config, geometry, deck, render, config.following(), None)
+        Self::freeze(id, config, geometry, deck, render, None)
     }
     fn freeze(
         id: &str,
@@ -279,7 +286,6 @@ impl Entry {
         geometry: Vec<u8>,
         mut deck: Deck,
         render: Option<meowlights_studio::Render>,
-        follow_playlist: bool,
         sync: Option<String>,
     ) -> Result<Self> {
         if let Some(render) = render {
@@ -295,7 +301,6 @@ impl Entry {
             geometry,
             deck: Arc::new(deck),
             player: Mutex::new(Player::default()),
-            follow_playlist,
         });
         Ok(Self {
             config: config.clone(),

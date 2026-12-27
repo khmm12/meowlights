@@ -50,8 +50,22 @@ Only enroll a controller with no other owner. Start with a **new** private state
 
 - `server.listen` is a local IPv4 address and fixed port, e.g. `0.0.0.0:7491` for all interfaces. Default: `127.0.0.1:7491`. For remote clients set a concrete `--endpoint` at initialization. HTTP sends tokens in cleartext; `--tls` enables HTTPS. See [server setup](server.md).
 - `server.metrics: true` exposes unauthenticated `GET /metrics` on the same port. Off by default. Restrict access with a firewall.
-- `devices.fir.uid` selects an enrollment by UID, not IP. Unmatched devices appear under `config.needs_enrollment` in status. With `follow_playlist: false`, use [manual controls](server.md). `true` grants automatic takeover only after OFF → stable playlist. A shared `sync` name requires at least two equal-duration tracks; it shares phase, not power.
+- `devices.fir.uid` selects an enrollment by UID, not IP. Unmatched devices appear under `config.needs_enrollment` in status. A shared `sync` name requires at least two equal-duration tracks; it shares phase, not power.
 - The watcher prepares changes before retiring idle outputs. A busy session stays on its current immutable frames. `config.pending` lists delayed replacements, `targets[].approved` shows active revisions. A bad edit sets `reload_failed` and leaves the previous configuration running. Review and restart for listener, metrics, FPS, write policy, group membership, UID swaps between outputs or executable asset changes with automatic playback enabled (`restart_required`). Startup trusts the local tree; keep writers trusted. Editing a shared playlist affects all its devices.
+
+### Choose an automatic playback policy
+
+With neither policy enabled, use [manual controls](server.md). `follow_playlist: true` still takes over only after `off` → stable `playlist`. In 0.12.0, opt into [following the controller's `rt` mode](server.md#follow_rt) in `meowlights.yaml`:
+
+```yaml
+devices:
+  fir:
+    uid: "DEVICE_UID"
+    playlist: winter
+    follow_rt: true
+```
+
+`devices.<id>.follow_rt: true` requires an assigned playlist and cannot be combined with `follow_playlist: true` on the same device. Edit YAML directly; there is no CLI flag, `--rig` option or MCP switch for this policy.
 
 ## Edit the same files via CLI, HTTP(S) or MCP
 

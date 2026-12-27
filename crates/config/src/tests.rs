@@ -1,6 +1,16 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn external_rt_requires_one_playlist_and_exclusive_policy() {
+    let load = |fields: &str| {
+        Root::parse(format!("version: 1\ndevices:\n  fir: {{uid: test1, {fields}}}\n").as_bytes())
+    };
+    assert!(load("follow_rt: true").is_err());
+    assert!(load("playlist: show, follow_playlist: true, follow_rt: true").is_err());
+    assert!(load("playlist: show, follow_rt: true").is_ok());
+}
+
 fn sample(root: &Path) -> Result<std::path::PathBuf> {
     let path = root.join("meowlights.yaml");
     fs::create_dir(root.join("playlists"))?;

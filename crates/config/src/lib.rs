@@ -42,8 +42,24 @@ pub struct Binding {
     pub playlist: Option<String>,
     #[serde(default)]
     pub follow_playlist: bool,
+    #[serde(default)]
+    pub follow_rt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    Playlist,
+    Rt,
+}
+impl Binding {
+    pub fn follow(&self) -> Option<Follow> {
+        if self.follow_rt {
+            Some(Follow::Rt)
+        } else {
+            self.follow_playlist.then_some(Follow::Playlist)
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +96,11 @@ impl Root {
                 "devices.{id}: invalid sync group"
             );
             ensure!(
-                b.playlist.is_some() || (!b.follow_playlist && b.sync.is_none()),
+                !(b.follow_playlist && b.follow_rt),
+                "devices.{id}: choose either follow_playlist or follow_rt"
+            );
+            ensure!(
+                b.playlist.is_some() || (b.follow().is_none() && b.sync.is_none()),
                 "devices.{id}: following and sync require a playlist"
             );
         }

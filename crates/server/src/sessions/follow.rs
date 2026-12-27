@@ -2,6 +2,7 @@
 //! lock; polling, preflight, the playback clock and release run outside it.
 use super::{Counters, Deck, Playback, Player};
 use anyhow::{Context, Result, ensure};
+use meowlights_config::Follow;
 use meowlights_twinkly::{Controller, ReleaseFailed, SessionExpired, Yield};
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +18,10 @@ use std::{
 enum Gate {
     #[default]
     Idle,
+    // External control: one session per observed RT interval, including at boot.
+    Rt {
+        latched: bool,
+    },
     Off(Instant),
     Renewing(Instant),
     Rising {
@@ -29,19 +34,25 @@ impl Gate {
         // A second client can invalidate our token while turning the lights on.
         // Keep only the last confirmed OFF, never a partial stability interval.
         *self = match *self {
+            Self::Rt { latched } => Self::Rt { latched },
             Self::Off(last) if expired => Self::Renewing(last),
             _ => Self::Idle,
         };
     }
 
     fn observe(&mut self, mode: &str, now: Instant) -> bool {
+        if let Self::Rt { latched } = self {
+            let start = mode == "rt" && !*latched;
+            *latched = mode == "rt";
+            return start;
+        }
         if mode == "off" {
             *self = Self::Off(now);
             return false;
         }
         // Consume by default, including before a potentially failed preflight.
         let (since, playlist) = match std::mem::take(self) {
-            Self::Idle => return false,
+            Self::Idle | Self::Rt { .. } => return false,
             Self::Off(_) => (now, None),
             Self::Renewing(last) => {
                 if mode != "playlist" || now.duration_since(last) > Duration::from_secs(2) {
@@ -98,16 +109,31 @@ impl State {
     }
 }
 
+// Replacing a score is not a new external RT selection. Transfer the
+// consumed interval with the controller, never with the output name.
+pub(crate) struct FollowLease {
+    pub controller: Controller,
+    rt_latched: bool,
+}
+impl From<Controller> for FollowLease {
+    fn from(controller: Controller) -> Self {
+        Self {
+            controller,
+            rt_latched: false,
+        }
+    }
+}
+
 pub(super) struct Follower {
     state: Arc<Mutex<State>>,
-    worker: JoinHandle<Result<Option<Controller>>>,
+    worker: JoinHandle<Result<Option<FollowLease>>>,
 }
 impl Player {
     pub(crate) fn follow(
         &mut self,
         deck: Arc<Deck>,
         revision: String,
-        mut controller: Controller,
+        mut lease: FollowLease,
     ) -> Result<()> {
         ensure!(
             !self.closed && self.active.is_none() && self.following.is_none(),
@@ -124,10 +150,10 @@ impl Player {
             thread::Builder::new()
                 .name("meowlights-follow".into())
                 .spawn(move || {
-                    watch(&mut controller, &deck, &revision, &totals, &state)?;
-                    Ok(Some(controller))
+                    watch(&mut lease, &deck, &revision, &totals, &state)?;
+                    Ok(Some(lease))
                 })
-                .context("start playlist follower")?
+                .context("start controller follower")?
         };
         self.following = Some(Follower { state, worker });
         Ok(())
@@ -180,7 +206,7 @@ impl Follower {
         }
         self.worker.thread().unpark();
     }
-    pub(super) fn close(self) -> Result<Option<Controller>> {
+    pub(super) fn close(self) -> Result<Option<FollowLease>> {
         self.shutdown();
         self.worker
             .join()
@@ -189,19 +215,24 @@ impl Follower {
 }
 
 fn watch(
-    controller: &mut Controller,
+    lease: &mut FollowLease,
     deck: &Deck,
     revision: &str,
     totals: &Counters,
     state: &Mutex<State>,
 ) -> Result<()> {
-    let mut connection = controller.connect_counted(&totals.reauthentications);
+    let mut connection = lease.controller.connect_counted(&totals.reauthentications);
     let mut observed = false;
-    let mut gate = Gate::default();
+    let mut gate = match deck.follow.context("missing follow policy")? {
+        Follow::Playlist => Gate::Idle,
+        Follow::Rt => Gate::Rt {
+            latched: lease.rt_latched,
+        },
+    };
     let mut offline = false;
     while !state.lock().unwrap().closed {
         if state.lock().unwrap().draining {
-            gate = Gate::default();
+            gate.interrupt(false);
             thread::park_timeout(Duration::from_millis(500));
             continue;
         }
@@ -228,16 +259,7 @@ fn watch(
             }
         };
         offline = false;
-        if !gate.observe(&mode, Instant::now()) {
-            observed = true;
-            state.lock().unwrap().mode = Some(mode);
-            thread::park_timeout(Duration::from_millis(500));
-            continue;
-        }
-        // Preflight can invalidate the session before the next idle poll.
-        observed = false;
-        let playback = Playback::new(revision.to_owned())?;
-        {
+        let playback = {
             let mut s = state.lock().unwrap();
             if s.closed {
                 break;
@@ -245,9 +267,20 @@ fn watch(
             if s.draining {
                 continue;
             }
+            if !gate.observe(&mode, Instant::now()) {
+                observed = true;
+                s.mode = Some(mode);
+                drop(s);
+                thread::park_timeout(Duration::from_millis(500));
+                continue;
+            }
+            // Preflight can invalidate the session before the next idle poll.
+            observed = false;
+            let playback = Playback::new(revision.to_owned())?;
             s.mode = None;
             s.active = Some(playback.clone());
-        }
+            playback
+        };
         totals.sessions.fetch_add(1, Relaxed);
         let result = playback.play(deck, totals, Some(&mut connection));
         if let Err(e) = &result
@@ -264,6 +297,7 @@ fn watch(
             s.release_error = None;
         }
         s.mode = match result {
+            Ok(()) if deck.follow == Some(Follow::Rt) => None,
             Ok(()) => Some("playlist".to_owned()),
             Err(e) => match e.downcast::<Yield>() {
                 Ok(Yield::Override(mode)) => {
@@ -280,6 +314,7 @@ fn watch(
             },
         };
     }
+    lease.rt_latched = matches!(gate, Gate::Rt { latched: true });
     // Other errors (including failed preflight) were logged and counted but
     // are not evidence of an unresolved release. Keep the lease transferable.
     state
@@ -359,6 +394,22 @@ mod tests {
                     .then_some(secs)
             })
             .collect()
+    }
+
+    #[test]
+    fn external_rt_latches_until_a_confirmed_exit() {
+        let mut gate = Gate::Rt { latched: false };
+        let now = Instant::now();
+        assert!(gate.observe("rt", now));
+        for expired in [true, false] {
+            gate.interrupt(expired);
+            assert!(!gate.observe("rt", now));
+        }
+        for mode in ["off", "playlist", "movie", "color", "effect"] {
+            assert!(!gate.observe(mode, now));
+            assert!(gate.observe("rt", now));
+            assert!(!gate.observe("rt", now));
+        }
     }
 
     #[test]

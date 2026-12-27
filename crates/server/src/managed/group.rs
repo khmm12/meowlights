@@ -68,9 +68,9 @@ impl Managed {
             {
                 return;
             }
-            if e.output.follow_playlist
+            if e.output.deck.follow.is_some()
                 && !current.get(id).is_some_and(|old| {
-                    old.output.follow_playlist && old.config.same_controller(&e.config)
+                    old.output.deck.follow.is_some() && old.config.same_controller(&e.config)
                 })
             {
                 let deck = &e.output.deck;
@@ -80,7 +80,7 @@ impl Managed {
                 ) else {
                     return;
                 };
-                leases.insert(id, owner);
+                leases.insert(id, owner.into());
             }
         }
         let old: Vec<_> = members
@@ -114,7 +114,7 @@ impl Managed {
             running.remove(id);
         }
         for &(id, e) in &members {
-            if e.output.follow_playlist
+            if e.output.deck.follow.is_some()
                 && let Err(error) = e.start_follower(None, leases.remove(id))
             {
                 eprintln!("could not start sync group {group}: {error:#}");
