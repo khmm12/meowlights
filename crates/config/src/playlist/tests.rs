@@ -19,6 +19,9 @@ fn fixture(key: &str) -> Option<Vec<u8>> {
 
 fn compiled(yaml: &str) -> Value {
     let project = compile(yaml.as_bytes(), |key| Ok(fixture(key))).unwrap();
+    let Program::Portable(project) = project.program else {
+        panic!("expected portable project")
+    };
     serde_json::from_slice(&project.canonical().unwrap()).unwrap()
 }
 
@@ -115,7 +118,7 @@ fn shader_and_wrap_render_with_incoming_scene_durations() {
         true,
     )
     .unwrap();
-    let rendered = project.render(&target, 4, None).unwrap();
+    let rendered = project.render(&target, 4).unwrap();
     let red = rendered
         .data
         .as_chunks::<8>()

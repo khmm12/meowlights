@@ -7,7 +7,7 @@ mod tests;
 mod tree;
 use anyhow::{Context, Result, ensure};
 use meowlights_protocol::{ConfigCommand as Command, check_private, valid_target};
-use meowlights_studio::{Project, Render, Target, digest};
+use meowlights_studio::{Project, Render, Snapshot, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -106,10 +106,29 @@ impl Root {
 pub fn listen(path: &Path) -> Result<SocketAddrV4> {
     Ok(tree::root(path)?.server.listen)
 }
+enum Program {
+    Portable(Project),
+    Local { snapshot: Snapshot, target: Target },
+}
 pub struct Track {
-    pub project: Project,
+    program: Program,
+    size: usize,
     pub revision: String,
     seconds: u64,
+}
+impl Track {
+    pub fn render(&self, target: &Target, fps: u32) -> Result<Render> {
+        match &self.program {
+            Program::Portable(p) => p.render(target, fps, None),
+            Program::Local { snapshot, .. } => target.local_snapshot(snapshot, fps),
+        }
+    }
+    fn rehearsal_target<'a>(&'a self, demo: &'a Target) -> &'a Target {
+        match &self.program {
+            Program::Portable(_) => demo,
+            Program::Local { target, .. } => target,
+        }
+    }
 }
 pub struct Installation {
     pub root: Root,
@@ -134,21 +153,12 @@ impl Installation {
         let mut playlists = BTreeMap::new();
         let mut remaining = 32usize << 20;
         for (id, source) in &tree.playlists {
-            let project = playlist::compile(source, |name| Ok(tree.assets.get(name).cloned()))
+            let track = playlist::compile(source, |name| Ok(tree.assets.get(name).cloned()))
                 .with_context(|| format!("playlists/{id}.yaml"))?;
-            let canonical = project.canonical()?;
             remaining = remaining
-                .checked_sub(canonical.len())
+                .checked_sub(track.size)
                 .context("combined projects exceed 32 MiB")?;
-            let seconds = project.seconds()?;
-            tracks.insert(
-                id.clone(),
-                Track {
-                    revision: digest(&canonical),
-                    project,
-                    seconds,
-                },
-            );
+            tracks.insert(id.clone(), track);
             playlists.insert(id.clone(), document::parse::<Value>(source)?);
         }
         let mut groups = BTreeMap::new();
@@ -191,8 +201,7 @@ impl Installation {
         for (name, track) in &self.tracks {
             if !assigned.contains(name.as_str()) {
                 track
-                    .project
-                    .render(&demo, self.root.server.fps, None)
+                    .render(track.rehearsal_target(&demo), self.root.server.fps)
                     .with_context(|| format!("playlists/{name}.yaml: simulation"))?;
             }
         }
@@ -205,8 +214,7 @@ pub fn render(path: &Path, playlist: &str, target: &Target) -> Result<Render> {
         .tracks
         .get(playlist)
         .context("unknown playlist")?
-        .project
-        .render(target, config.root.server.fps, None)
+        .render(target, config.root.server.fps)
 }
 pub fn local(path: &Path, command: Command) -> Result<Value> {
     let config = tree::transaction(

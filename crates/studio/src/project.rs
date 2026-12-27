@@ -165,7 +165,7 @@ impl Project {
         } else {
             let score = self.playlist.as_ref().context("project needs a playlist")?;
             let snapshot = Snapshot::from_assets(score, &self.assets()?)?;
-            target.render_score(snapshot, fps)?
+            target.render_score(&snapshot, fps)?
         };
         render.info["revision"] = json!(revision);
         Ok(render)

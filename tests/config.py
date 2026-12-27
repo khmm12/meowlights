@@ -278,7 +278,53 @@ def connected(cli, path):
             print("PASS observed read-only policy latches until restart")
         assert registry.read_bytes() == enrolled
         print("PASS loopback enrollment, enabled pinned TLS metrics, no registry overwrite")
+        recorded_reload(cli, path, enrolled)
         sync_reload(cli, path, s, registry, enrolled)
+
+
+def recorded_reload(cli, path, enrolled):
+    root = path.parent
+    capture = json.loads(enrolled)["devices"]["saved"]["layout"]
+    original = put(cli.root / "original.json", capture)
+    layout_id = cli.run("inspect", "--map", original)["layout"]
+    (root / "layouts").mkdir()
+    (root / "recordings").mkdir()
+    put(root / "layouts" / f"{layout_id}.json", capture)
+    clip = root / "recordings/clip.wrgb"
+    clip.write_bytes(bytes([1, 2, 3, 4]) * len(capture["coordinates"]))
+    score = root / "playlists/recorded.yaml"
+    score.write_text(
+        f"version: 1\nlayout: '{layout_id}'\nscenes:\n  - recording: clip\n    fps: 25\n    duration: 1s\n"
+    )
+    with cli.server("--config", path, pair=False):
+
+        def approved():
+            return cli.remote("--target", "fir", "status")["approved"][0]
+
+        config = cli.run("config", "get", "--profile", cli.profile)
+        cli.run(
+            "config",
+            "assign",
+            "--profile",
+            cli.profile,
+            "--id",
+            "fir",
+            "--playlist",
+            "recorded",
+            "--if-revision",
+            config["revision"],
+        )
+        current = approved()
+        assert current["wire_sha256"] == hashlib.sha256(clip.read_bytes() * FPS).hexdigest()
+        assert current["source"] == "local_show" and not cli.remote("list")["revisions"]
+        clip.write_bytes(b"bad frame")
+        wait_for("broken clip", lambda: cli.remote("status")["config"]["reload_failed"])
+        assert approved() == current
+        clip.write_bytes(bytes([4, 3, 2, 1]) * len(capture["coordinates"]))
+        expected = hashlib.sha256(clip.read_bytes() * FPS).hexdigest()
+        wait_for("new clip", lambda: approved()["wire_sha256"] == expected)
+        assert approved()["revision"] != current["revision"]
+    print("PASS recorded YAML, private enrollment, invalid clip recovery and reload")
 
 
 def sync_reload(cli, path, s, registry, enrolled):

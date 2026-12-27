@@ -152,7 +152,7 @@ impl Managed {
                     let target = Target::from_capture(&geometry, false)?;
                     let library = Workspace::open(&svc.state.join("library"), target)?;
                     let render = track
-                        .map(|t| t.project.render(&library.target, svc.fps, None))
+                        .map(|t| t.render(&library.target, svc.fps))
                         .transpose()
                         .with_context(|| format!("devices.{id}"))?;
                     let sync = b

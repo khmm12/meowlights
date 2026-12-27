@@ -13,6 +13,21 @@ Run in the unpacked kit. FFmpeg is only needed for video. Use `--map FILE` for s
 
 Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the HTTPS address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
 
+## Use a recorded clip
+
+For [WRGB recordings](playback.md), run `./meowlights --json inspect --map tree.json` on the **original** capture. Substitute `layout` for `LAYOUT` below, copy the capture to `layouts/LAYOUT.json` (use that same digest in the filename) and the raw clip to `recordings/snow.wrgb`. Use one layout per playlist, the recording's own `fps` (1–240) and no seed. Omit `layout` for effect-only playlists.
+
+```yaml
+version: 1
+layout: "LAYOUT"
+transition: {type: crossfade, duration: 1s}
+scenes:
+  - {recording: snow, fps: 25, duration: 30s}
+  - {effect: fireflies, duration: 10s}
+```
+
+`config check` rehearses this playlist against its saved layout. For `config render` pass `--map tree.json`. A different physical mapping fails before activation. These files are local, never part of a portable project. With automatic playback, changing recording or layout bytes requires a restart just like changing code.
+
 ## Choose a transition
 
 The playlist's `transition` supplies defaults. An incoming scene can override `type`, `duration` or `feather`. The first transition wraps from the last scene. Each scene lasts whole seconds **including** its transition (seconds or milliseconds); the loop length does not shrink. Both effects keep moving. A single scene plays without a transition.
@@ -41,7 +56,7 @@ Only enroll a controller with no other owner. Start with a **new** private state
 
 `server.read_only` defaults to true. External editor changes are still watched. Set it to false locally and restart to enable write-back. `--read-only` locks the process. A server observing a switch back to read-only denies writes until restart. This controls configuration only, not library uploads, playback or private state.
 
-Pair an [operator](server.md) and substitute the latest `revision` after **each** operation. Use `--config meowlights.yaml` instead of `--profile ...` for local edits. Local checks rehearse on the simulated map, not on enrolled hardware. Remote writes prepare the enrolled outputs before saving. One command edits one file; other comments and order are retained. The revision covers the entire installation including assets. On conflict read again; never blindly retry. External editors do not participate in the writer lock.
+Pair an [operator](server.md) and substitute the latest `revision` after **each** operation. Use `--config meowlights.yaml` instead of `--profile ...` for local edits. Local checks use the simulated map for procedural playlists and saved layouts for recordings. Remote writes prepare the enrolled outputs before saving. One command edits one file; other comments and order are retained. The revision covers the entire installation including assets. On conflict read again; never blindly retry. External editors do not participate in the writer lock.
 
 ```sh
 ./meowlights --json config get --profile home.meow-profile

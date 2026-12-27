@@ -98,3 +98,47 @@ fn links_cannot_silently_change_the_reviewed_assets() -> Result<()> {
     assert!(Tree::read(&path).is_err());
     Ok(())
 }
+#[test]
+fn recorded_playlist_checks_original_map_and_tracks_clip_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = sample(root)?;
+    let map = br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1}]}"#;
+    let target = Target::from_capture(map, false)?;
+    let layout = meowlights_studio::layout_fingerprint(&target.map);
+    let playlist = root.join("playlists/show.yaml");
+    let yaml = format!(
+        "version: 1\nlayout: '{layout}'\nscenes:\n  - recording: winter\n    fps: 2\n    duration: 1s\n  - effect: ice\n    duration: 1s\n    transition: {{type: crossfade, duration: 1s}}\n"
+    );
+    fs::write(&playlist, &yaml)?;
+    fs::create_dir(root.join("recordings"))?;
+    fs::create_dir(root.join("layouts"))?;
+    let clip = root.join("recordings/winter.wrgb");
+    fs::write(&clip, [40; 8])?;
+    assert!(local(&path, Command::Get {}).is_err());
+    fs::write(root.join(format!("layouts/{layout}.json")), map)?;
+    let state = local(&path, Command::Get {})?;
+    let first = render(&path, "show", &target)?;
+    assert_eq!(&first.data[..8], &[40; 8]);
+    assert_eq!(&first.data[240..248], &[40; 8]);
+    assert!(render(&path, "show", &Target::open(None)?).is_err());
+    fs::write(&clip, [50; 8])?;
+    assert_ne!(
+        first.info["revision"],
+        render(&path, "show", &target)?.info["revision"]
+    );
+    assert!(local(&path, assign(state["revision"].as_str().unwrap().into())).is_err());
+    fs::write(&clip, [50; 7])?;
+    assert!(local(&path, Command::Get {}).is_err());
+    fs::write(&clip, [50; 8])?;
+    for invalid in [
+        "effect: ice",
+        "recording: ../winter",
+        "recording: winter\n    effect: ice",
+        "recording: winter\n    seed: 1",
+    ] {
+        fs::write(&playlist, yaml.replace("recording: winter", invalid))?;
+        assert!(local(&path, Command::Get {}).is_err());
+    }
+    Ok(())
+}

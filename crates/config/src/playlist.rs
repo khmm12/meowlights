@@ -1,9 +1,10 @@
-//! Compile a YAML playlist into a portable score without opening paths.
+//! Compile a portable or installation-bound playlist without opening paths.
 use super::document;
+use super::{Program, Track};
 use crate::valid_target;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, encoded_len, engine::general_purpose::STANDARD};
-use meowlights_studio::Project;
+use meowlights_studio::{Project, Snapshot, Target, digest, layout_fingerprint};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,16 +23,23 @@ struct Playlist {
     _name: Option<String>,
     #[serde(default, deserialize_with = "present")]
     transition: Option<Transition>,
+    #[serde(default, deserialize_with = "present")]
+    layout: Option<String>,
     scenes: Vec<Scene>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scene {
-    effect: String,
+    #[serde(default, deserialize_with = "present")]
+    effect: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    recording: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    fps: Option<u32>,
     duration: String,
-    #[serde(default)]
-    seed: u32,
+    #[serde(default, deserialize_with = "present")]
+    seed: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     transition: Option<Transition>,
 }
@@ -70,16 +78,20 @@ struct Rule {
 }
 
 #[derive(Serialize)]
-struct PortableScene {
+struct ResolvedScene {
     file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
     seconds: u32,
     seed: u32,
     fade_ms: u32,
-    transition: Option<PortableTransition>,
+    transition: Option<ResolvedTransition>,
 }
 
 #[derive(Serialize)]
-struct PortableTransition {
+struct ResolvedTransition {
     file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     feather: Option<f64>,
@@ -152,7 +164,7 @@ impl Rule {
         default: &Self,
         scene_seconds: u32,
         path: &str,
-    ) -> Result<(u32, Option<PortableTransition>)> {
+    ) -> Result<(u32, Option<ResolvedTransition>)> {
         if matches!(self.mode, Mode::Cut) {
             return Ok((0, None));
         }
@@ -163,11 +175,11 @@ impl Rule {
         );
         let transition = match &self.mode {
             Mode::Cut | Mode::Crossfade => None,
-            Mode::Mask(file) => Some(PortableTransition {
+            Mode::Mask(file) => Some(ResolvedTransition {
                 file: file.clone(),
                 feather: Some(self.feather.or(default.feather).unwrap_or(0.25)),
             }),
-            Mode::Shader(file) => Some(PortableTransition {
+            Mode::Shader(file) => Some(ResolvedTransition {
                 file: file.clone(),
                 feather: None,
             }),
@@ -179,12 +191,13 @@ impl Rule {
 #[derive(Clone, Copy)]
 enum Family {
     Effect,
+    Recording,
     Transition,
 }
 
 struct Assets<F> {
     read: F,
-    files: BTreeMap<String, (String, String)>,
+    files: BTreeMap<String, (String, Vec<u8>)>,
     remaining: usize,
 }
 
@@ -193,6 +206,7 @@ impl<F: FnMut(&str) -> Result<Option<Vec<u8>>>> Assets<F> {
         ensure!(valid_target(id), "{field}: invalid asset ID {id:?}");
         let (dir, suffixes): (_, &[_]) = match family {
             Family::Effect => ("effects", &[".lua", ".wasm"]),
+            Family::Recording => ("recordings", &[".wrgb"]),
             Family::Transition => (
                 "transitions",
                 &[".lua", ".wasm", ".shader.lua", ".shader.wasm"],
@@ -217,14 +231,15 @@ impl<F: FnMut(&str) -> Result<Option<Vec<u8>>>> Assets<F> {
         } else {
             format!("{id}{suffix}")
         };
-        let source = self
-            .encode(&key, code)
-            .with_context(|| format!("{field}: {key}"))?;
-        self.files.insert(base, (file.clone(), source));
+        if !matches!(family, Family::Recording) {
+            self.charge_code(&key, &code)
+                .with_context(|| format!("{field}: {key}"))?;
+        }
+        self.files.insert(base, (file.clone(), code));
         Ok(file)
     }
 
-    fn encode(&mut self, key: &str, code: Vec<u8>) -> Result<String> {
+    fn charge_code(&mut self, key: &str, code: &[u8]) -> Result<()> {
         let lua = key.ends_with(".lua");
         let len = if lua {
             ensure!(
@@ -241,10 +256,9 @@ impl<F: FnMut(&str) -> Result<Option<Vec<u8>>>> Assets<F> {
             .checked_sub(len)
             .context("project exceeds 8 MiB")?;
         if lua {
-            String::from_utf8(code).context("expected UTF-8 Lua")
-        } else {
-            Ok(STANDARD.encode(code))
+            std::str::from_utf8(code).context("expected UTF-8 Lua")?;
         }
+        Ok(())
     }
 }
 
@@ -268,7 +282,7 @@ impl Write for JsonSize {
 pub(super) fn compile(
     bytes: &[u8],
     read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
-) -> Result<Project> {
+) -> Result<Track> {
     let playlist: Playlist = document::parse(bytes)?;
     ensure!(
         playlist.version == 1,
@@ -302,11 +316,17 @@ pub(super) fn compile(
             total <= MAX_SECONDS,
             "scenes[{i}].duration: playlist exceeds 1 hour"
         );
-        let file = assets.resolve(
-            &scene.effect,
-            Family::Effect,
-            &format!("scenes[{i}].effect"),
-        )?;
+        let file = match (&scene.effect, &scene.recording, scene.fps, scene.seed) {
+            (Some(id), None, None, _) => {
+                assets.resolve(id, Family::Effect, &format!("scenes[{i}].effect"))?
+            }
+            (None, Some(id), Some(1..=240), None) => {
+                assets.resolve(id, Family::Recording, &format!("scenes[{i}].recording"))?
+            }
+            _ => anyhow::bail!(
+                "scenes[{i}]: expected effect with optional seed or recording with fps (1..240)"
+            ),
+        };
         let path = format!("scenes[{i}].transition");
         let rule = scene
             .transition
@@ -323,10 +343,12 @@ pub(super) fn compile(
                 .unwrap_or(&default)
                 .incoming(&default, seconds, &path)?
         };
-        scenes.push(PortableScene {
+        scenes.push(ResolvedScene {
             file,
             seconds,
-            seed: scene.seed,
+            seed: scene.seed.unwrap_or_default(),
+            fps: scene.fps,
+            layout: scene.fps.and(playlist.layout.clone()),
             fade_ms,
             transition,
         });
@@ -339,32 +361,79 @@ pub(super) fn compile(
         })
         .collect();
     ensure!(used.len() <= 128, "project exceeds 128 assets");
-    let effects = assets
+    let files: BTreeMap<_, _> = assets
         .files
         .into_values()
         .filter(|(file, _)| used.contains(file))
         .collect();
     #[derive(Serialize)]
-    struct PortablePlaylist {
+    struct ResolvedPlaylist {
         fade_ms: u32,
-        scenes: Vec<PortableScene>,
+        scenes: Vec<ResolvedScene>,
     }
     #[derive(Serialize)]
     struct PortableProject {
         version: u32,
         effects: BTreeMap<String, String>,
-        playlist: PortablePlaylist,
+        playlist: ResolvedPlaylist,
     }
+    let recorded = scenes.iter().any(|s| s.fps.is_some());
+    ensure!(
+        recorded == playlist.layout.is_some(),
+        "layout is required only for recorded playlists"
+    );
+    let score = ResolvedPlaylist { fade_ms: 0, scenes };
+    if let Some(layout) = playlist.layout {
+        ensure!(
+            meowlights_protocol::valid_digest(&layout),
+            "invalid layout fingerprint"
+        );
+        let key = format!("layouts/{layout}.json");
+        let capture =
+            (assets.read)(&key)?.with_context(|| format!("missing original capture {key}"))?;
+        let target = Target::from_capture(&capture, false)?;
+        ensure!(
+            layout_fingerprint(&target.map) == layout,
+            "wrong original capture"
+        );
+        let raw = serde_json::to_vec(&score)?;
+        let size = raw.len() + capture.len() + files.values().map(Vec::len).sum::<usize>();
+        let snapshot = Snapshot::from_local_assets(&raw, &files)?;
+        return Ok(Track {
+            revision: snapshot.fingerprint(),
+            seconds: total.into(),
+            size,
+            program: Program::Local { snapshot, target },
+        });
+    }
+    let effects = files
+        .into_iter()
+        .map(|(name, bytes)| {
+            let source = if name.ends_with(".lua") {
+                String::from_utf8(bytes)?
+            } else {
+                STANDARD.encode(bytes)
+            };
+            Ok((name, source))
+        })
+        .collect::<Result<_>>()?;
     let project = PortableProject {
         version: 1,
         effects,
-        playlist: PortablePlaylist { fade_ms: 0, scenes },
+        playlist: score,
     };
     let mut size = JsonSize::default();
     serde_json::to_writer_pretty(&mut size, &project)?;
     let mut raw = Vec::with_capacity(size.0);
     serde_json::to_writer_pretty(&mut raw, &project)?;
-    Project::parse(&raw)
+    let project = Project::parse(&raw)?;
+    let canonical = project.canonical()?;
+    Ok(Track {
+        revision: digest(&canonical),
+        seconds: project.seconds()?,
+        size: canonical.len(),
+        program: Program::Portable(project),
+    })
 }
 
 #[cfg(test)]

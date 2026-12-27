@@ -49,7 +49,13 @@ impl Tree {
         };
         let mut budget = 32usize << 20;
         let mut docs = 1usize << 20;
-        for folder in ["playlists", "effects", "transitions"] {
+        for folder in [
+            "playlists",
+            "effects",
+            "transitions",
+            "recordings",
+            "layouts",
+        ] {
             let dir = parent(path).join(folder);
             match dir.symlink_metadata() {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -75,7 +81,11 @@ impl Tree {
                     let data = read(&file, YAML_LIMIT.min(docs))?;
                     docs -= data.len();
                     tree.playlists.insert(id.into(), data);
-                } else if name.ends_with(".lua") || name.ends_with(".wasm") {
+                } else if match folder {
+                    "recordings" => name.ends_with(".wrgb"),
+                    "layouts" => name.ends_with(".json"),
+                    _ => name.ends_with(".lua") || name.ends_with(".wasm"),
+                } {
                     ensure!(tree.assets.len() < 512, "too many assets");
                     let data = read(&file, (8 << 20).min(budget))?;
                     budget -= data.len();

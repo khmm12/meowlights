@@ -3,7 +3,7 @@ mod project;
 pub mod video;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, Timeline};
-pub use meowlights_player::Score;
+pub use meowlights_player::{Score, Snapshot, layout_fingerprint};
 pub use project::{Project, Workspace};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -105,13 +105,15 @@ impl Target {
     /// Only callers with an explicit trusted local path may resolve files.
     /// A snapshot revision covers the score and exactly the assets it read.
     pub fn local_show(&self, path: &Path, fps: u32) -> Result<Render> {
-        let snapshot = meowlights_player::Snapshot::load(path)?;
+        self.local_snapshot(&Snapshot::load(path)?, fps)
+    }
+    pub fn local_snapshot(&self, snapshot: &Snapshot, fps: u32) -> Result<Render> {
         let mut render = self.render_score(snapshot, fps)?;
         render.info["revision"] = render.info["score_sha256"].clone();
         render.info["source"] = json!("local_show");
         Ok(render)
     }
-    fn render_score(&self, snapshot: meowlights_player::Snapshot, fps: u32) -> Result<Render> {
+    fn render_score(&self, snapshot: &Snapshot, fps: u32) -> Result<Render> {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(60);
         let cycle = snapshot.render(&self.map, fps, || Instant::now() >= deadline)?;

@@ -159,7 +159,14 @@ impl Snapshot {
     /// Portable projects supply all bytes in memory. Never fall back to disk.
     pub fn from_assets(score: &Score, assets: &BTreeMap<String, Vec<u8>>) -> Result<Self> {
         score.check_project_names()?;
-        Self::resolve(&serde_json::to_vec(score)?, |name, limit| {
+        Self::from_local_assets(&serde_json::to_vec(score)?, assets)
+    }
+    pub fn fingerprint(&self) -> String {
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(self.id))
+    }
+    /// A locally compiled score may also reference recorded frames. No disk fallback.
+    pub fn from_local_assets(raw: &[u8], assets: &BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        Self::resolve(raw, |name, limit| {
             let key = name.to_str().context("invalid asset name")?;
             let asset = assets
                 .get(key)
