@@ -1,0 +1,58 @@
+[← MeowLights](../README.md) · [Русский](config.ru.md)
+
+# A file-based installation (0.10)
+
+## Try it without hardware, an agent or a server
+
+Run in the unpacked kit. FFmpeg is only needed for video. Use `--map FILE` for saved geometry; by default you will see a simulated spruce.
+
+```sh
+./meowlights --json config check --config meowlights.yaml
+./meowlights config render --config meowlights.yaml --playlist winter --preview gold.mp4
+```
+
+Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the HTTPS address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
+
+## Choose a transition
+
+The playlist's `transition` supplies defaults. An incoming scene can override `type`, `duration` or `feather`. The first transition wraps from the last scene. Each scene lasts whole seconds **including** its transition (seconds or milliseconds); the loop length does not shrink. Both effects keep moving. A single scene plays without a transition.
+
+- `cut` is instant (the default without a transition). `crossfade` blends all LEDs at once.
+- `rise` resolves to [transitions/rise.lua](../transitions/rise.lua). A static mask returns one arrival in [0,1] per unique point. `feather` is the fraction of the transition spent changing each light, strictly between 0 and 1, default 0.25. Only masks take it.
+- `gilded` resolves to [transitions/gilded.shader.lua](../transitions/gilded.shader.lua). A shader receives `(x,y,z,u,p,from,to)` at each point inside the fade. `p` is linear progress, with the original colors guaranteed at the endpoints. `from` and `to` have `r`, `g`, `b`, `w` channels (0–255). Return four finite numbers in that order. The gold ribbon in the sample adds its own color, not just a mix of the two inputs. The player precomputes the cycle, never running guest code on the network clock.
+- Use `.lua` or `.wasm` for effects in `effects/` and masks in `transitions/`; put `.shader` before the extension for a shader. Exactly one match per name. For Rust use `meowlights::shader!` with `fn(Point, f32, Rgbw, Rgbw) -> Rgbw`. Build [this example](../transitions/dusk.shader.rs) from source with `./meowlights build --transition transitions/dusk.shader.rs -o transitions/dusk.shader.wasm` and the wasm32-unknown-unknown target. In [JSON scores](playback.md), override `fade_ms` per scene (zero cuts), use `"transition":{"file":"dusk.shader.wasm"}` without feather. In portable projects and MCP use flat `.mask.lua`, `.mask.wasm`, `.shader.lua` or `.shader.wasm` names, text Lua or standard base64 WASM.
+
+## Connect an installation
+
+Only enroll a controller with no other owner. Start with a **new** private state directory. Substitute the discovered UID for `DEVICE_UID` and in YAML before starting the server. With an existing matching state, skip initialization and enrollment. Private pins, saved geometry and credentials stay outside YAML. Do not mix `--config` with `--rig`, `--manage-devices` or static approvals. Switching modes does not migrate or overwrite old assignments. Recreate them explicitly and keep the original files for rollback.
+
+```sh
+./meowlights server init --config meowlights.yaml --state ./lights-state
+./meowlights device discover
+./meowlights device add DEVICE_UID --id fir --state ./lights-state
+./meowlights server run --config meowlights.yaml --state ./lights-state
+```
+
+- Use a private, fixed IPv4:port for `server.listen` (default `127.0.0.1:7491`). A different pinned endpoint requires matching TLS state, not an automatic re-pair. `server.metrics.enabled: true` enables HTTPS `GET /metrics` on that socket, loopback only unless `server.metrics.peer` names one exact private collector IP. Restrict access with a firewall. The textfile exporter is independent.
+- `devices.fir.uid` selects an enrollment by UID, not IP. Unmatched devices appear under `config.needs_enrollment` in status. With `follow_playlist: false`, use [manual controls](server.md). `true` grants automatic takeover only after OFF → stable playlist. A shared `sync` name requires at least two equal-duration tracks; it shares phase, not power.
+- The watcher prepares changes before retiring idle outputs. A busy session stays on its current immutable frames. `config.pending` lists delayed replacements, `targets[].approved` shows active revisions. A bad edit sets `reload_failed` and leaves the previous configuration running. Review and restart for listener, metrics, FPS, write policy, group membership, UID swaps between outputs or executable asset changes with automatic playback enabled (`restart_required`). Startup trusts the local tree; keep writers trusted. Editing a shared playlist affects all its devices.
+
+## Edit the same files via CLI, HTTPS or MCP
+
+`server.read_only` defaults to true. External editor changes are still watched. Set it to false locally and restart to enable write-back. `--read-only` locks the process. A server observing a switch back to read-only denies writes until restart. This controls configuration only, not library uploads, playback or private state.
+
+Pair an [operator](server.md) and substitute the latest `revision` after **each** operation. Use `--config meowlights.yaml` instead of `--profile ...` for local edits. Local checks rehearse on the simulated map, not on enrolled hardware. Remote writes prepare the enrolled outputs before saving. One command edits one file; other comments and order are retained. The revision covers the entire installation including assets. On conflict read again; never blindly retry. External editors do not participate in the writer lock.
+
+```sh
+./meowlights --json config get --profile home.meow-profile
+./meowlights config set-transition --profile home.meow-profile --playlist winter --scene-index 1 --type crossfade --duration 2s --if-revision REV
+./meowlights config assign --profile home.meow-profile --id fir --playlist winter --if-revision NEW_REV
+```
+
+Connected operator MCP: `get_config`, `assign_playlist`, `set_scene_transition` (zero-based `scene_index`, flat `kind`, optional `duration` and `feather`, `if_revision`). HTTPS `POST /v1/config` accepts `{"action":"get"}`, `{"action":"assign","id":"fir","playlist":"winter","if_revision":"REV"}` or:
+
+```json
+{"action":"set_scene_transition","playlist":"winter","scene_index":1,"transition":{"type":"gilded","duration":"1500ms"},"if_revision":"REV"}
+```
+
+Only the named assignment or the full transition override can be replaced. No arbitrary paths, code uploads into this tree, server policy changes or playback commands through this endpoint. Place reviewed assets and new playlists locally first. Publishing a portable project does not install it.

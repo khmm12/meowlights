@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 
+mod files;
+mod group;
+pub(super) use files::Files;
+
 #[derive(Clone)]
 struct Entry {
     config: Device,
@@ -26,6 +30,7 @@ struct Desired {
 }
 
 pub(super) struct Managed {
+    pub(super) files: Option<Files>,
     options: Options,
     running: RwLock<Entries>,
     desired: Mutex<Desired>,
@@ -35,6 +40,7 @@ impl Managed {
     pub(super) fn new(options: Options) -> Self {
         Self {
             options,
+            files: None,
             running: RwLock::default(),
             desired: Mutex::default(),
         }
@@ -131,6 +137,11 @@ impl Managed {
         let Ok(mut desired) = self.desired.try_lock() else {
             return Ok(());
         };
+        if let Some(files) = &self.files {
+            let result = self.reload_files(svc, files, &mut desired);
+            files.failed.store(result.is_err(), Ordering::Release);
+            return result;
+        }
         let path = svc.state.join(devices::FILE);
         if !path.try_exists()? {
             ensure!(desired.hash.is_empty(), "missing registry");
@@ -147,17 +158,32 @@ impl Managed {
     }
     fn apply(&self, svc: &Service, next: &Entries) {
         let current = self.running.read().unwrap().clone();
+        let groups: std::collections::BTreeSet<_> = current
+            .values()
+            .chain(next.values())
+            .filter_map(|e| e.output.sync.as_deref())
+            .collect();
+        for group in groups {
+            self.apply_group(svc, group, &current, next);
+        }
         for (id, old) in &current {
-            if !next.contains_key(id)
-                && let Ok(mut player) = old.output.player.try_lock()
-                && matches!(player.retire_if_idle(&mut None), Ok(true))
-            {
-                self.running.write().unwrap().remove(id);
+            if old.output.sync.is_none() && !next.contains_key(id) {
+                let mut player = old.output.player.lock().unwrap();
+                player.drain(true);
+                if matches!(player.retire_if_idle(&mut None), Ok(true)) {
+                    self.running.write().unwrap().remove(id);
+                }
             }
         }
         for (id, entry) in next {
+            if entry.output.sync.is_some() {
+                continue;
+            }
             let old = current.get(id);
             if old.is_some_and(|e| Arc::ptr_eq(&e.output, &entry.output)) {
+                if let Ok(mut player) = entry.output.player.try_lock() {
+                    player.drain(false);
+                }
                 continue;
             }
             // Do not admit a second name for the same controller while its
@@ -236,28 +262,39 @@ impl Entry {
         let geometry = config.geometry()?;
         let target = Target::from_capture(&geometry, false)?;
         let library = Workspace::open(&svc.state.join("library"), target)?;
-        let mut approved = BTreeMap::new();
-        if let Some(render) = config.render(&library, svc.fps)? {
+        let render = config.render(&library, svc.fps)?;
+        let deck = Deck {
+            sync: None,
+            library,
+            approved: BTreeMap::new(),
+            device: Some(config.pin()?),
+            instance: auth::random()?,
+        };
+        Self::freeze(id, config, geometry, deck, render, config.following(), None)
+    }
+    fn freeze(
+        id: &str,
+        config: &Device,
+        geometry: Vec<u8>,
+        mut deck: Deck,
+        render: Option<meowlights_studio::Render>,
+        follow_playlist: bool,
+        sync: Option<String>,
+    ) -> Result<Self> {
+        if let Some(render) = render {
             let revision = render.info["revision"]
                 .as_str()
                 .context("missing revision")?
                 .to_owned();
-            approved.insert(revision, render);
+            deck.approved.insert(revision, render);
         }
-        let deck = Arc::new(Deck {
-            sync: None,
-            library,
-            approved,
-            device: Some(config.pin()?),
-            instance: auth::random()?,
-        });
         let output = Arc::new(Output {
             id: Some(id.to_owned()),
-            sync: None,
+            sync,
             geometry,
-            deck,
+            deck: Arc::new(deck),
             player: Mutex::new(Player::default()),
-            follow_playlist: config.following(),
+            follow_playlist,
         });
         Ok(Self {
             config: config.clone(),
@@ -276,9 +313,7 @@ pub(super) async fn watch(svc: Arc<Service>) {
                 .await;
         let failed = !matches!(update, Ok(Ok(())));
         if failed && !warned {
-            eprintln!(
-                "could not reconcile devices.json; check configuration and controller leases"
-            );
+            eprintln!("could not reconcile outputs; check configuration and controller leases");
         }
         warned = failed;
     }

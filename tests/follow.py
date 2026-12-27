@@ -38,6 +38,8 @@ def wait_for(description, check, timeout=9):
 
 class WatchController(Controller):
     def read_mode(self, s):
+        if s.case == "offline_preflight" and s.maps >= 2:
+            return self.reply(503)
         if s.case == "expired_preflight" and s.maps == 2 and s.sessions == 1:
             return self.reply(401)
         mode = s.mode

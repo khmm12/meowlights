@@ -19,6 +19,10 @@ pub fn workspace() -> Result<PathBuf> {
     absolute(base()?.data_local_dir().join("meowlights/workspace"))
 }
 
+pub fn config() -> Result<PathBuf> {
+    absolute(base()?.config_dir().join("meowlights/meowlights.yaml"))
+}
+
 pub fn state() -> Result<PathBuf> {
     let base = base()?;
     absolute(
@@ -36,9 +40,11 @@ mod tests {
     fn platform_defaults_are_absolute_distinct_paths() -> Result<()> {
         let workspace = workspace()?;
         let state = state()?;
-        assert!(workspace.is_absolute() && state.is_absolute());
+        let config = config()?;
+        assert!(workspace.is_absolute() && state.is_absolute() && config.is_absolute());
         assert!(workspace.ends_with("meowlights/workspace"));
         assert!(state.ends_with("meowlights/server"));
+        assert!(config.ends_with("meowlights/meowlights.yaml"));
         assert_ne!(workspace, state);
         Ok(())
     }
@@ -51,19 +57,34 @@ mod tests {
         // tests on other threads. Neither case creates anything on disk.
         if let Some(mode) = std::env::var_os(MODE) {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-            let (data, state_dir) = if mode == "absolute" {
-                (home.join("data"), home.join("state"))
+            let (data, state_dir, config_dir) = if mode == "absolute" {
+                (home.join("data"), home.join("state"), home.join("config"))
             } else {
-                (home.join(".local/share"), home.join(".local/state"))
+                (
+                    home.join(".local/share"),
+                    home.join(".local/state"),
+                    home.join(".config"),
+                )
             };
             assert_eq!(workspace()?, data.join("meowlights/workspace"));
             assert_eq!(state()?, state_dir.join("meowlights/server"));
+            assert_eq!(config()?, config_dir.join("meowlights/meowlights.yaml"));
             return Ok(());
         }
         let home = std::env::temp_dir().join("meowlights-test-home");
-        for (mode, data, state) in [
-            ("absolute", home.join("data"), home.join("state")),
-            ("relative", PathBuf::from("relative"), PathBuf::new()),
+        for (mode, data, state, config) in [
+            (
+                "absolute",
+                home.join("data"),
+                home.join("state"),
+                home.join("config"),
+            ),
+            (
+                "relative",
+                PathBuf::from("relative"),
+                PathBuf::new(),
+                PathBuf::from("relative"),
+            ),
         ] {
             let child = std::process::Command::new(std::env::current_exe()?)
                 .arg("xdg_absolute_overrides_and_relative_fallbacks")
@@ -71,6 +92,7 @@ mod tests {
                 .env("HOME", &home)
                 .env("XDG_DATA_HOME", data)
                 .env("XDG_STATE_HOME", state)
+                .env("XDG_CONFIG_HOME", config)
                 .output()?;
             assert!(
                 child.status.success(),

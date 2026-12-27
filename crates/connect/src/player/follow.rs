@@ -67,6 +67,7 @@ impl Gate {
 #[derive(Default)]
 struct State {
     closed: bool,
+    draining: bool,
     mode: Option<String>,
     active: Option<Arc<Playback>>,
     release_error: Option<anyhow::Error>,
@@ -132,7 +133,25 @@ impl Player {
         Ok(())
     }
 }
+/// Called with all player mutexes held. Seal the entire group at the same
+/// boundary used by the workers to publish their next session, or none of it.
+pub(super) fn seal_idle<'a>(followers: impl Iterator<Item = &'a Follower>) -> bool {
+    let mut states: Vec<_> = followers.map(|f| f.state.lock().unwrap()).collect();
+    if states
+        .iter()
+        .any(|s| s.active.is_some() || s.release_error.is_some())
+    {
+        return false;
+    }
+    for state in &mut states {
+        state.closed = true;
+    }
+    true
+}
 impl Follower {
+    pub(super) fn drain(&self, draining: bool) {
+        self.state.lock().unwrap().draining = draining;
+    }
     pub(super) fn status(&self) -> Value {
         let state = self.state.lock().unwrap();
         if !state.closed && self.worker.is_finished() {
@@ -179,8 +198,12 @@ fn watch(
     let mut connection = controller.connect();
     let mut gate = Gate::default();
     let mut offline = false;
-    let mut failure = None;
     while !state.lock().unwrap().closed {
+        if state.lock().unwrap().draining {
+            gate = Gate::default();
+            thread::park_timeout(Duration::from_millis(500));
+            continue;
+        }
         let mode = match connection.mode() {
             Ok(m) => m,
             Err(e) => {
@@ -199,9 +222,6 @@ fn watch(
             }
         };
         offline = false;
-        if mode != "rt" {
-            failure = None;
-        }
         if !gate.observe(&mode, Instant::now()) {
             state.lock().unwrap().mode = Some(mode);
             thread::park_timeout(Duration::from_millis(500));
@@ -212,6 +232,9 @@ fn watch(
             let mut s = state.lock().unwrap();
             if s.closed {
                 break;
+            }
+            if s.draining {
+                continue;
             }
             s.mode = None;
             s.active = Some(playback.clone());
@@ -242,21 +265,19 @@ fn watch(
                 Err(e) => {
                     if e.is::<ReleaseFailed>() {
                         s.release_error = Some(e);
-                    } else {
-                        failure = Some(e);
                     }
                     None
                 }
             },
         };
     }
-    // Never retry a write after losing contact. Surface unresolved errors on close.
+    // Other errors (including failed preflight) were logged and counted but
+    // are not evidence of an unresolved release. Keep the lease transferable.
     state
         .lock()
         .unwrap()
         .release_error
         .take()
-        .or(failure)
         .map_or(Ok(()), Err)
 }
 

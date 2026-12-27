@@ -1,0 +1,431 @@
+"""YAML authoring, HTTPS and reloads. Run from the kit; only loopback fixtures."""
+
+import base64
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import sys
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from discovery import broadcast
+from follow import CLI, LOOPBACK, controller, observe, put, wait_for
+from player import layout
+
+FPS = 16
+WINTER = """version: 1
+name: Winter  # preserve this label
+transition: {type: cascade, duration: 1s, feather: 0.25}
+scenes:
+  - effect: red
+    duration: 1s
+  - effect: blue
+    duration: 1s
+    transition: {type: pivot}
+  - effect: red
+    duration: 1s
+    transition: {type: cut}
+  - effect: blue  # final scene
+    duration: 1s
+    transition: {type: crossfade, duration: 500ms}
+# end of score
+"""
+
+
+def tree(root, listen):
+    for subdir in ("effects", "transitions", "playlists"):
+        (root / subdir).mkdir(parents=True)
+    (root / "effects/red.lua").write_text("return function() return 200,20,0,4 end")
+    (root / "effects/blue.lua").write_text("return function() return 0,40,120,8 end")
+    (root / "transitions/cascade.lua").write_text("return function(x,y) return 1-y end")
+    (root / "transitions/pivot.shader.lua").write_text(
+        "return function(x,y,z,u,p,from,to) return from.r,to.g,100*p,from.w+to.w end"
+    )
+    (root / "playlists/winter.yaml").write_text(WINTER)
+    (root / "playlists/summer.yaml").write_text(
+        "version: 1\nscenes:\n  - effect: blue\n    duration: 1s\n"
+    )
+    path = root / "meowlights.yaml"
+    path.write_text(f"""version: 1
+server:
+  listen: "{listen}"
+  fps: {FPS}
+  read_only: false
+  metrics: {{enabled: false}}
+devices:
+  fir:
+    uid: fixture
+    playlist: winter  # leave this here
+    follow_playlist: false
+""")
+    return path
+
+
+@contextmanager
+def sandbox():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        os.environ["HOME"] = os.environ["USERPROFILE"] = td
+        os.environ["XDG_STATE_HOME"] = str(root / "xdg")
+        with socket.socket() as sock:
+            sock.bind((LOOPBACK, 0))
+            listen = f"{LOOPBACK}:{sock.getsockname()[1]}"
+        yield CLI(Path(sys.argv[1]).resolve(), root), tree(root / "config", listen)
+
+
+def pair(cli, role):
+    invite, profile = cli.root / f"{role}.invite", cli.root / f"{role}.json"
+    cli.admin("invite", "--role", role, "-o", invite)
+    cli.run("pair", invite, "--profile", profile)
+    return profile
+
+
+def api(profile, status, **command):
+    """Check actual status codes, including rejections independent of CLI validation."""
+    p = json.loads(profile.read_bytes())
+    host, port = p["endpoint"]["listen"].split(":")
+    assert host == LOOPBACK
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=base64.b64decode(p["endpoint"]["certificate"]))
+    with closing(http.client.HTTPSConnection(host, int(port), context=ctx, timeout=5)) as c:
+        if command:
+            auth = f"Bearer {p['id']}.{p['token']}"
+            c.request("POST", "/v1/config", json.dumps(command), {"Authorization": auth})
+        else:
+            c.request("GET", "/metrics")
+        response = c.getresponse()
+        assert response.status == status, (command, response.status)
+        raw = response.read()
+        assert str(profile.parent).encode() not in raw
+        return raw
+
+
+def render(cli, path):
+    capture = put(
+        cli.root / "map.json",
+        {
+            "source": "2d",
+            "synthesized": False,
+            "coordinates": [{"x": 1, "y": 1}, {"x": 0, "y": 0}, {"x": 1, "y": 1}],
+        },
+    )
+
+    def movie(name):
+        out = cli.root / name
+        report = cli.run(
+            "config",
+            "render",
+            "--config",
+            path,
+            "--playlist",
+            "winter",
+            "--map",
+            capture,
+            "--export",
+            out,
+        )
+        raw = (out / "movie.wrgb").read_bytes()
+        assert len(raw) == 4 * FPS * 12 and report["frames"] == 4 * FPS
+        assert report["wire_sha256"] == hashlib.sha256(raw).hexdigest()
+        return raw
+
+    wire = movie("lua")
+    frames = [wire[i : i + 12] for i in range(0, len(wire), 12)]
+    red, blue = bytes([4, 200, 20, 0]), bytes([8, 0, 40, 120])
+    assert frames[0] == blue * 3 and frames[FPS // 2] == red + blue + red
+    assert frames[FPS] == red * 3 and frames[FPS + FPS // 2] == bytes([12, 200, 40, 50]) * 3
+    assert frames[2 * FPS] == red * 3  # cut, not the inherited cascade
+    assert frames[3 * FPS] == red * 3
+    assert frames[3 * FPS + FPS // 4] == bytes([6, 100, 30, 60]) * 3
+    assert frames[3 * FPS + FPS // 2] == blue * 3
+    print("PASS wrap, coincident LEDs, Lua mask and RGBW shader, cut and timed crossfade")
+
+    assets = path.parent / "transitions"
+    kit = Path("transitions")
+    if (kit / "cascade.wasm").is_file():
+        mask = assets / "cascade.lua"
+        wasm = assets / "cascade.wasm"
+        wasm.write_bytes((kit / wasm.name).read_bytes())
+        source = mask.read_bytes()
+        mask.unlink()
+        assert movie("wasm-mask") == wire
+        wasm.unlink()
+        mask.write_bytes(source)
+        print("PASS full Lua/WASM mask wire parity")
+    if (kit / "dusk.shader.wasm").is_file():
+        shader = assets / "pivot.shader.lua"
+        source = shader.read_bytes()
+        shader.write_bytes((kit / "dawn.shader.lua").read_bytes())
+        dawn = movie("dawn")
+        shader.unlink()
+        wasm = assets / "pivot.shader.wasm"
+        wasm.write_bytes((kit / "dusk.shader.wasm").read_bytes())
+        assert movie("dusk") == dawn != wire
+        wasm.unlink()
+        shader.write_bytes(source)
+        print("PASS full kit Lua/WASM shader wire parity")
+
+
+def local(cli, path):
+    def run(action, *args, bad=False):
+        return cli.run("config", action, "--config", path, *args, bad=bad)
+
+    root = path.parent
+    score = root / "playlists/winter.yaml"
+    original = path.read_text()
+    run("check")
+    render(cli, path)
+    for bad in (
+        WINTER.replace("effect: red", "effect: ../effects/red"),
+        WINTER.replace("type: pivot", "type: ../transitions/pivot"),
+        WINTER.replace("version: 1", "version: 1\nversion: 1"),
+    ):
+        score.write_text(bad)
+        run("check", bad=True)
+    score.write_text(WINTER)
+    # Both files are valid individually. Selection must not depend on lookup order.
+    duplicate = root / "transitions/pivot.lua"
+    duplicate.write_bytes((root / "transitions/cascade.lua").read_bytes())
+    run("check", bad=True)
+    duplicate.unlink()
+    run("render", "--playlist", "../playlists/winter", bad=True)
+    args = ("--id", "fir", "--playlist", "summer", "--if-revision")
+    path.write_text(original.replace("  read_only: false\n", ""))
+    locked = run("get")
+    assert locked["read_only"]
+    run("assign", *args, locked["revision"], bad=True)
+    assert path.read_text() == original.replace("  read_only: false\n", "")
+    path.write_text(original)
+    rev = run("get")["revision"]
+    score.write_text(WINTER + "# manual edit\n")
+    run("assign", *args, rev, bad=True)
+    current = run("get")
+    assert current["revision"] != rev and path.read_text() == original
+    assert set(current["playlists"]) == {"winter", "summer"}
+    updated = run(
+        "set-transition",
+        "--playlist",
+        "winter",
+        "--scene-index",
+        "3",
+        "--type",
+        "cut",
+        "--if-revision",
+        current["revision"],
+    )
+    assert updated["playlists"]["winter"]["scenes"][3]["transition"] == {"type": "cut"}
+    assert run("get")["revision"] == updated["revision"] != current["revision"]
+    assert path.read_text() == original
+    expected = WINTER.replace("type: crossfade, duration: 500ms", "type: cut")
+    assert score.read_text() == expected + "# manual edit\n"
+    print(
+        "PASS strict names, ambiguity, read-only default, comment conflict and surgical edit"
+    )
+
+
+def connected(cli, path):
+    opts = ("--config", path)
+    cli.admin("init", *opts)
+    cli.admin("run", *opts, "--manage-devices", bad=True)
+    cli.admin("run", *opts, "--fps", "24", bad=True)
+
+    def config(action, *args, bad=False):
+        return cli.run("config", action, "--profile", cli.profile, *args, bad=bad)
+
+    assign = ("--id", "fir", "--playlist", "summer", "--if-revision")
+    with cli.server(*opts, "--read-only"):
+        empty = cli.remote("status")
+        assert empty["targets"] == [] and empty["config"]["needs_enrollment"] == ["fir"]
+        api(cli.profile, 404)
+        reader = pair(cli, "reader")
+        cli.run("config", "get", "--profile", reader, bad=True)
+        api(reader, 403, action="get")
+        api(cli.profile, 400, action="get", path="../devices.json")
+        current = config("get")
+        assert current["read_only"] and current["devices"]["fir"]["uid"] == "fixture"
+        before = path.read_bytes()
+        config("assign", *assign, current["revision"], bad=True)
+        assert path.read_bytes() == before
+        print("PASS empty registry, operator vs reader, --read-only and disabled TLS metrics")
+
+    path.write_text(path.read_text().replace("enabled: false", "enabled: true"))
+    with controller(cli.root, "success") as (s, pin):
+        with broadcast(pin) as fixture:
+            # Local enrollment and YAML use different names for the same UID.
+            cli.run(
+                "device", "add", "fixture", "--id", "saved", "--state", cli.state, *fixture
+            )
+        assert s.sessions == 1 and not s.writes
+        registry = cli.state / "devices.json"
+        enrolled = registry.read_bytes()
+        with cli.server(*opts, pair=False):
+            assert b"meowlights_snapshot_timestamp_seconds" in api(cli.profile, 200)
+            assert not config("get")["read_only"]
+            assert not cli.remote("list")["revisions"]
+            reloads(cli, path, s, config, assign)
+            writable = path.read_text()
+            path.write_text(writable.replace("read_only: false", "read_only: true"))
+            assert config("get")["runtime"]["read_only"]
+            path.write_text(writable)
+            locked = config("get")
+            assert locked["read_only"] and not locked["server"]["read_only"]
+            config("assign", *assign, locked["revision"], bad=True)
+            assert path.read_text() == writable
+            print("PASS observed read-only policy latches until restart")
+        assert registry.read_bytes() == enrolled
+        print("PASS loopback enrollment, enabled pinned TLS metrics, no registry overwrite")
+        sync_reload(cli, path, s, registry, enrolled)
+
+
+def sync_reload(cli, path, s, registry, enrolled):
+    # The second output must reject play before attempting a connection.
+    devices = json.loads(enrolled)
+    wall = json.loads(enrolled)["devices"]["saved"]
+    wall["pin"].update(uid="other", ip="127.0.0.2")
+    devices["devices"]["wall"] = wall
+    put(registry, devices)
+    group = (
+        path.read_text().split("devices:")[0]
+        + """devices:
+  fir: {uid: fixture, sync: pair, playlist: winter}
+  wall: {uid: other, sync: pair, playlist: winter}
+"""
+    )
+    path.write_text(group)
+
+    def summary():
+        return cli.remote("status")["config"]
+
+    with cli.server("--config", path, pair=False):
+        fir = cli.remote("--target", "fir", "status")
+        wall = cli.remote("--target", "wall", "status")
+        swapped = group.replace("fixture", "temp").replace("other", "fixture")
+        path.write_text(swapped.replace("temp", "other"))
+        wait_for("pin swap needs restart", lambda: summary()["restart_required"])
+        path.write_text(group)
+        wait_for("original pins restored", lambda: not summary()["restart_required"])
+        frame_count = len(s.frames)
+        session = cli.remote(
+            "--target",
+            "fir",
+            "play",
+            fir["approved"][0]["revision"],
+            "--instance",
+            fir["instance"],
+        )["session"]
+        wait_for("group playback", lambda: len(s.frames) > frame_count + 2)
+        path.write_text(group.replace("uid: other", "uid: missing"))
+        wait_for("group draining", lambda: summary()["pending"] == ["fir", "wall"])
+        cli.remote(
+            "--target",
+            "wall",
+            "play",
+            wall["approved"][0]["revision"],
+            "--instance",
+            wall["instance"],
+            bad=True,
+        )
+        assert cli.remote("--target", "fir", "status")["session"] == session
+        cli.remote("--target", "fir", "stop", session)
+        wait_for("group removed", lambda: not cli.remote("status")["targets"])
+    print("PASS UID swap requires restart; incomplete group drains without new starts")
+
+    # Lose contact at the last preflight read and stay offline through reload.
+    # No RT was acquired, so neither the lease nor the peer may get stuck.
+    s.case, s.maps = "offline_preflight", 0
+    before = len(s.writes), len(s.frames)
+    path.write_text(group.replace("uid: fixture", "uid: fixture, follow_playlist: true"))
+    with cli.server("--config", path, pair=False):
+        peer = cli.remote("--target", "wall", "status")["instance"]
+        observe(s, "playlist")
+        observe(s, "off")
+        observe(s, "playlist")
+        wait_for(
+            "failed preflight",
+            lambda: s.maps == 2 and b"503" in (cli.root / "server.log").read_bytes(),
+        )
+        path.write_text(group)
+        wait_for(
+            "peer replacement",
+            lambda: cli.remote("--target", "wall", "status")["instance"] != peer,
+        )
+        assert not cli.remote("--target", "fir", "status")["following"]
+        assert not summary()["pending"]
+    assert before == (len(s.writes), len(s.frames))
+    print("PASS failed preflight without RT ownership allows group replacement")
+
+
+def reloads(cli, path, s, config, assign):
+    def target(*args, bad=False):
+        return cli.remote("--target", "fir", *args, bad=bad)
+
+    def status():
+        return target("status")
+
+    def digest(playlist):
+        capture = put(cli.root / "spruce.json", layout)
+        return cli.run(
+            "config", "render", "--config", path, "--playlist", playlist, "--map", capture
+        )["wire_sha256"]
+
+    old = status()
+    [approval] = old["approved"]
+    assert old["live"] and old["state"] == "idle" and not s.writes
+    assert approval["fps"] == FPS and approval["wire_sha256"] == digest("winter")
+    score = path.parent / "playlists/winter.yaml"
+    source = score.read_text()
+    rev = config("get")["revision"]
+    broken = source.replace("type: pivot", "type: missing")
+    score.write_text(broken)
+    wait_for("failed reload warning", lambda: cli.remote("status")["config"]["reload_failed"])
+    config("assign", *assign, rev, bad=True)
+    assert score.read_text() == broken
+    assert status()["instance"] == old["instance"] and status()["approved"] == [approval]
+    score.write_text(source.replace("type: pivot", "type: crossfade"))
+    winter = digest("winter")
+    assert winter != approval["wire_sha256"]
+    wait_for("idle reload", lambda: status()["approved"][0]["wire_sha256"] == winter)
+    active = status()
+    assert active["instance"] != old["instance"] and not s.writes
+    api(cli.profile, 409, action="assign", id="fir", playlist="summer", if_revision=rev)
+    recovered = config("get")
+    assert (
+        not recovered["runtime"]["reload_failed"]
+        and not recovered["runtime"]["needs_enrollment"]
+    )
+    current = recovered["revision"]
+    assert current != rev
+    print("PASS invalid reload keeps last approval, idle reload, HTTP 409 on stale write")
+
+    revision = active["approved"][0]["revision"]
+    session = target("play", revision, "--instance", active["instance"])["session"]
+    wait_for("loopback UDP", lambda: len(s.frames) > 3)
+    before, original = score.read_bytes(), path.read_text()
+    changed = config("assign", *assign, current)
+    assert changed["devices"]["fir"]["playlist"] == "summer"
+    assert changed["runtime"]["pending"] == ["fir"]
+    assert changed["revision"] == config("get")["revision"] != current
+    assert score.read_bytes() == before
+    assert path.read_text() == original.replace("playlist: winter", "playlist: summer")
+    count = len(s.frames)
+    wait_for("old session still advancing", lambda: len(s.frames) > count + FPS)
+    assert status()["session"] == session and status()["instance"] == active["instance"]
+    target("stop", session)
+    summer = digest("summer")
+    wait_for("deferred switch", lambda: status()["approved"][0]["wire_sha256"] == summer)
+    new = status()
+    assert new["state"] == "idle" and new["instance"] != active["instance"]
+    assert cli.remote("status")["config"]["pending"] == []
+    target("play", new["approved"][0]["revision"], "--instance", active["instance"], bad=True)
+    assert status()["state"] == "idle" and s.mode == "playlist" and s.position == 1
+    print("PASS lossless assignment, active session preserved, idle swap and stale instance")
+
+
+if __name__ == "__main__":
+    with sandbox() as (cli, path):
+        local(cli, path)
+        connected(cli, path)

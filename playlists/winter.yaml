@@ -1,0 +1,10 @@
+version: 1
+name: Winter lights
+transition: {type: rise, duration: 2s, feather: 0.3}
+scenes:
+  - effect: fireflies
+    duration: 10s
+    seed: 42
+  - effect: relay-fir
+    duration: 12s
+    transition: {type: gilded, duration: 1500ms}

@@ -37,6 +37,8 @@ mod tests;
 
 #[derive(Default)]
 pub struct ServerOptions {
+    pub config: Option<PathBuf>,
+    pub read_only: bool,
     pub advertise: Option<String>,
     pub manage_devices: bool,
     pub discovery: meowlights_twinkly::discovery::Options,
@@ -135,7 +137,11 @@ impl Service {
             return only.status(role);
         }
         let targets: Vec<_> = outputs.iter().map(|o| o.status(role)).collect();
-        json!({"ok":true,"role":role,"targets":targets})
+        let mut status = json!({"ok":true,"role":role,"targets":targets});
+        if let Some(files) = self.managed.as_ref().and_then(|m| m.files.as_ref()) {
+            status["config"] = files.status();
+        }
+        status
     }
     fn follow(&self) -> Result<()> {
         // Pre-acquire all local leases before the first worker may log in.
@@ -186,7 +192,22 @@ impl Service {
     fn authorize(&self, action: &str, auth: &str) -> Result<(String, auth::Role), Code> {
         let (id, role) = auth::authorize(&self.state, auth).map_err(|_| Code::UNAUTHORIZED)?;
         match action {
-            "devices" if !role.controls() || self.managed.is_none() => Err(Code::FORBIDDEN),
+            "devices"
+                if !role.controls()
+                    || !self.managed.as_ref().is_some_and(|m| m.files.is_none()) =>
+            {
+                Err(Code::FORBIDDEN)
+            }
+            "config"
+                if !role.controls()
+                    || self
+                        .managed
+                        .as_ref()
+                        .and_then(|m| m.files.as_ref())
+                        .is_none() =>
+            {
+                Err(Code::FORBIDDEN)
+            }
             "push" if !role.writes() => Err(Code::FORBIDDEN),
             "play" | "stop" if !role.controls() => Err(Code::FORBIDDEN),
             _ => Ok((id, role)),
@@ -211,6 +232,11 @@ impl Service {
         let (grant, role) = self.authorize(action, auth)?;
         let library = self.library();
         let reply = match action {
+            "config" => self.managed.as_ref().ok_or(Code::FORBIDDEN)?.configure(
+                self,
+                parse(body)?,
+                &grant,
+            )?,
             "devices" => self
                 .managed
                 .as_ref()
@@ -355,14 +381,34 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
 }
 
 pub fn run_with_options(
-    settings: Settings,
+    mut settings: Settings,
     shutdown: Arc<AtomicBool>,
     options: ServerOptions,
 ) -> Result<Value> {
+    anyhow::ensure!(
+        !options.read_only || options.config.is_some(),
+        "--read-only requires --config"
+    );
+    let e = auth::endpoint(&settings.state)?;
+    let files = if let Some(path) = options.config {
+        anyhow::ensure!(
+            !options.manage_devices && settings.metrics_peer.is_none(),
+            "--config controls devices and metrics"
+        );
+        let files = managed::Files::open(path, options.read_only)?;
+        anyhow::ensure!(
+            e.listen == files.startup.listen,
+            "server.listen differs from pinned endpoint; initialize matching TLS state explicitly"
+        );
+        settings.fps = files.startup.fps;
+        settings.metrics_peer = files.startup.peer();
+        Some(files)
+    } else {
+        None
+    };
     if let Some(peer) = settings.metrics_peer {
         super::private(std::net::SocketAddrV4::new(peer, 1))?;
     }
-    let e = auth::endpoint(&settings.state)?;
     let key = bounded(&settings.state.join("key.der"))?;
     let cert = B64.decode(e.certificate)?;
     let socket = TcpListener::bind(e.listen)?;
@@ -377,7 +423,7 @@ pub fn run_with_options(
         "discovery fixture requires a loopback server"
     );
     anyhow::ensure!(
-        !options.manage_devices
+        (!options.manage_devices && files.is_none())
             || (settings.map.is_none()
                 && settings.rig.is_none()
                 && settings.device.is_none()
@@ -387,8 +433,10 @@ pub fn run_with_options(
         "choose managed devices or a static rig, not both"
     );
     let mut service = Service::open(settings, shutdown.clone())?;
-    if options.manage_devices {
-        service.managed = Some(managed::Managed::new(options.discovery));
+    if options.manage_devices || files.is_some() {
+        let mut manager = managed::Managed::new(options.discovery);
+        manager.files = files;
+        service.managed = Some(manager);
     }
     let service = Arc::new(service);
     let _advertisement = options
@@ -397,7 +445,9 @@ pub fn run_with_options(
         .map(|name| crate::bonjour::advertise(name, e.listen))
         .transpose()?;
     if let Some(manager) = &service.managed {
-        crate::devices::configure_fps(&service.state, service.fps)?;
+        if options.manage_devices {
+            crate::devices::configure_fps(&service.state, service.fps)?;
+        }
         manager.reload(&service)?;
     }
     service.write_metrics()?;

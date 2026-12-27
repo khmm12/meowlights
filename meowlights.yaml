@@ -1,0 +1,14 @@
+version: 1
+server:
+  listen: "127.0.0.1:7491"
+  read_only: true
+  fps: 30
+  metrics:
+    enabled: false
+
+# Replace this placeholder with a UID from your own private enrollment.
+devices:
+  fir:
+    uid: "EXAMPLE-UID-FIR"
+    playlist: winter
+    follow_playlist: false

@@ -1,4 +1,5 @@
 //! Local stdio adapter. Paired mode delegates only explicitly remote operations.
+mod config;
 mod devices;
 
 use anyhow::{Context, Result, bail};
@@ -33,7 +34,7 @@ struct Lookup {
 struct Asset {
     /// Required on a rig: exact output ID from list_targets. Omit otherwise.
     target: Option<String>,
-    /// Flat name ending in .lua, .wasm, or .mask.wasm for a transition.
+    /// Flat .lua/.wasm effect name. Use .mask.lua/.mask.wasm for a static transition, or .shader.lua/.shader.wasm for a dynamic one.
     name: String,
     /// Lua text or standard base64 of a compiled WASM module.
     source: String,
@@ -257,7 +258,7 @@ impl Studio {
         .await
     }
     #[tool(
-        description = "Check Lua or compiled WASM and sample at t=0 without saving. Lua returns function(x,y,z,u,t,seed) returning r,g,b,w in 0..255; only math, no random."
+        description = "Validate and sample an effect, static mask or dynamic shader without saving. Lua has math only. Effects return function(x,y,z,u,t,seed) yielding r,g,b,w in 0..255; .mask.lua uses function(x,y,z,u) yielding one arrival in [0,1]; .shader.lua uses function(x,y,z,u,p,from,to) yielding r,g,b,w in 0..255 with normalized progress p and from/to tables keyed r,g,b,w."
     )]
     async fn validate_effect(&self, Parameters(p): Parameters<Asset>) -> CallToolResult {
         self.target_job(self.select(p.target.as_deref()), move |w| {
@@ -299,7 +300,7 @@ impl Studio {
         .await
     }
     #[tool(
-        description = "Set a project score using asset names, never paths. Optional fade_ms. First scene transition is the wrap. Preview the returned revision to test execution."
+        description = "Set a project score with asset names, never paths. Optional fade_ms per score or scene. Static masks require feather; dynamic shaders do not accept it. First scene transition is the wrap. Preview the returned revision to test execution."
     )]
     async fn save_playlist(&self, Parameters(p): Parameters<Playlist>) -> CallToolResult {
         self.job(move |w| {
@@ -376,17 +377,17 @@ impl ServerHandler for Studio {
     }
 }
 pub fn serve(workspace: Workspace) -> Result<()> {
-    launch(vec![workspace], None, None)
+    launch(vec![workspace], None, None, false)
 }
 pub fn connected(path: &std::path::Path, c: Client) -> Result<()> {
-    let (role, targets) = c.setup()?;
+    let (role, targets, config) = c.setup_with_config()?;
     let workspaces = targets
         .into_iter()
         .map(|target| Workspace::open(path, target))
         .collect::<Result<Vec<_>>>()?;
-    launch(workspaces, Some(Arc::new(c)), Some(role))
+    launch(workspaces, Some(Arc::new(c)), Some(role), config)
 }
-fn routes(role: Option<Role>) -> ToolRouter<Studio> {
+fn routes(role: Option<Role>, config: bool) -> ToolRouter<Studio> {
     let mut tool_router = Studio::tool_router();
     if role.is_none() {
         for name in ["player_status", "list_projects", "pull_project"] {
@@ -397,7 +398,12 @@ fn routes(role: Option<Role>) -> ToolRouter<Studio> {
         tool_router.remove_route("push_project");
     }
     if role.is_some_and(Role::controls) {
-        tool_router.merge(Studio::device_router());
+        // Both modes have assign_playlist, with different schemas and endpoints.
+        tool_router.merge(if config {
+            Studio::config_router()
+        } else {
+            Studio::device_router()
+        });
     } else {
         for name in ["play_project", "stop_player"] {
             tool_router.remove_route(name);
@@ -409,12 +415,13 @@ fn launch(
     workspaces: Vec<Workspace>,
     remote: Option<Arc<Client>>,
     role: Option<Role>,
+    config: bool,
 ) -> Result<()> {
     let studio = Studio {
         remote,
         workspaces: workspaces.into(),
         slot: Arc::new(Semaphore::new(1)),
-        tool_router: routes(role),
+        tool_router: routes(role, config),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -439,7 +446,7 @@ mod tests {
             remote: None,
             workspaces: Arc::new([]),
             slot: Arc::new(Semaphore::new(1)),
-            tool_router: routes(Some(Role::Operator)),
+            tool_router: routes(Some(Role::Operator), false),
         };
         assert_eq!(
             studio.list_targets().structured_content,
@@ -457,7 +464,7 @@ mod tests {
             Some(Role::Author),
             Some(Role::Operator),
         ] {
-            let router = routes(role);
+            let router = routes(role, false);
             assert!(router.has_route("list_targets"));
             for name in [
                 "discover_devices",
@@ -472,6 +479,50 @@ mod tests {
                     "{name}"
                 );
             }
+            assert!(!router.has_route("get_config"));
+            assert!(!router.has_route("set_scene_transition"));
+        }
+    }
+
+    #[test]
+    fn config_server_exposes_only_config_operations_to_operators() {
+        for role in [
+            None,
+            Some(Role::Reader),
+            Some(Role::Author),
+            Some(Role::Operator),
+        ] {
+            let router = routes(role, true);
+            for name in ["get_config", "assign_playlist", "set_scene_transition"] {
+                assert_eq!(
+                    router.has_route(name),
+                    role == Some(Role::Operator),
+                    "{name}"
+                );
+            }
+            for name in [
+                "discover_devices",
+                "list_devices",
+                "add_device",
+                "refresh_device",
+            ] {
+                assert!(!router.has_route(name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_schema_matches_server_mode() {
+        for (config, field, legacy) in [
+            (true, "playlist", "revision"),
+            (false, "revision", "playlist"),
+        ] {
+            let router = routes(Some(Role::Operator), config);
+            let fields = router.get("assign_playlist").unwrap().input_schema["properties"]
+                .as_object()
+                .unwrap();
+            assert!(fields.contains_key(field) && !fields.contains_key(legacy));
+            assert_eq!(fields.contains_key("if_revision"), config);
         }
     }
 

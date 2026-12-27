@@ -60,6 +60,15 @@ enum Source {
     Show { path: PathBuf, revision: String },
 }
 impl Device {
+    pub(crate) fn uid(&self) -> Option<&str> {
+        self.pin["uid"].as_str()
+    }
+    /// A YAML installation borrows only calibration and identity, never an old assignment.
+    pub(crate) fn enrollment(&self) -> Self {
+        let mut saved = self.clone();
+        saved.assignment = None;
+        saved
+    }
     pub(crate) fn same_controller(&self, other: &Self) -> bool {
         self.pin["uid"] == other.pin["uid"]
     }

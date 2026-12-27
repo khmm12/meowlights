@@ -32,26 +32,44 @@ impl Input {
 pub struct Offline {
     #[command(flatten)]
     input: Input,
+    #[command(flatten)]
+    output: Output,
+}
+#[derive(Args)]
+pub struct Output {
+    /// Encode a fixed-camera MP4 to a new file
     #[arg(long)]
     preview: Option<PathBuf>,
+    /// Export wire frames and a manifest to a new directory
     #[arg(long)]
     export: Option<PathBuf>,
 }
+impl Output {
+    pub fn check(&self) -> Result<()> {
+        for path in self.preview.iter().chain(&self.export) {
+            ensure!(!path.try_exists()?, "output exists: {}", path.display());
+        }
+        ensure!(
+            self.preview.is_none() || self.preview != self.export,
+            "choose separate outputs"
+        );
+        Ok(())
+    }
+
+    pub fn write(self, map: &Layout, data: &[u8], fps: u32, info: &Value) -> Result<()> {
+        if let Some(path) = self.preview {
+            video::encode(map, data, fps, &path)?;
+        }
+        if let Some(path) = self.export {
+            export::write(&path, info, data, map.leds() * 4, fps)?;
+        }
+        Ok(())
+    }
+}
 pub fn offline(o: Offline) -> Result<Value> {
-    for p in o.preview.iter().chain(&o.export) {
-        ensure!(!p.try_exists()?, "output exists: {}", p.display());
-    }
-    ensure!(
-        o.preview.is_none() || o.preview != o.export,
-        "choose separate outputs"
-    );
+    o.output.check()?;
     let (map, cycle, info) = o.input.compile(|| false)?;
-    if let Some(p) = o.preview {
-        video::encode(&map, cycle.bytes(), o.input.fps, &p)?;
-    }
-    if let Some(p) = o.export {
-        export::write(&p, &info, cycle.bytes(), map.leds() * 4, o.input.fps)?;
-    }
+    o.output.write(&map, cycle.bytes(), o.input.fps, &info)?;
     Ok(info)
 }
 #[derive(Args)]

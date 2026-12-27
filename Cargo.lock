@@ -1024,11 +1024,11 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meowlights"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "meowlights-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-connect"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1061,10 +1061,12 @@ dependencies = [
  "meowlights-player",
  "meowlights-studio",
  "meowlights-twinkly",
+ "oneyaml",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "ureq",
@@ -1072,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "mlua",
@@ -1083,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1098,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-player"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "meowlights-core",
@@ -1110,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-studio"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1126,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "meowlights-twinkly"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1285,6 +1287,32 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "oneyaml"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "012eedfd7bdf5cab8d0a1d74045de91f85ce95f896e1c01d8823c00f5996a4ff"
+dependencies = [
+ "oneyaml-core",
+ "oneyaml-syntax",
+ "serde",
+]
+
+[[package]]
+name = "oneyaml-core"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e2e181b3c919971064d609bc7a35e2e684219c73e272a811a6dda04af23a219"
+
+[[package]]
+name = "oneyaml-syntax"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872a60f6bb202c0c5316a0085bab7c07980857e2e2b171b709a89c2e90e677f4"
+dependencies = [
+ "oneyaml-core",
+]
 
 [[package]]
 name = "option-ext"

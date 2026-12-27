@@ -78,6 +78,8 @@ def assets(stage, host):
                 "README*.md",
                 "docs",
                 "skills",
+                "meowlights.yaml",
+                "playlists",
                 "effects",
                 "examples",
                 "transitions",
@@ -111,6 +113,7 @@ def smoke(folder, command):
         raise ValueError("unexpected version")
     for args in [
         ("project", "examples/winter.meow.json"),
+        ("config", "render", "--config", "meowlights.yaml", "--playlist", "winter"),
         ("show", "examples/show.json"),
         ("show", "examples/relay-fir.json"),
         ("show", "examples/relay-curtain.json", "--map", "examples/relay-grid.json"),

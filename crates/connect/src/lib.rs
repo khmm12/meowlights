@@ -2,6 +2,7 @@
 mod auth;
 pub mod bonjour;
 mod client;
+pub mod config;
 pub mod devices;
 mod player;
 mod server;

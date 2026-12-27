@@ -20,8 +20,12 @@ pub enum Server {
     Init {
         #[arg(long)]
         state: Option<PathBuf>,
-        #[arg(long, default_value_t = LOOPBACK)]
-        listen: SocketAddrV4,
+        /// HTTPS address (defaults to 127.0.0.1:7491 without --config)
+        #[arg(long)]
+        listen: Option<SocketAddrV4>,
+        /// Use the listen address from this YAML configuration
+        #[arg(long, value_name = "PATH", conflicts_with = "listen")]
+        config: Option<PathBuf>,
     },
     /// Probe the configured HTTPS server with its pinned certificate
     Health {
@@ -48,6 +52,12 @@ pub enum Server {
         /// Existing server state (omit to use or initialize the platform default)
         #[arg(long)]
         state: Option<PathBuf>,
+        /// Load YAML playlists and assignments. Enroll devices locally with `device add --state` first.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["manage_devices", "rig", "allow", "allow_show", "fps", "metrics_peer", "map", "device", "follow_playlist"])]
+        config: Option<PathBuf>,
+        /// Block API edits even if YAML allows them
+        #[arg(long, requires = "config")]
+        read_only: bool,
         /// Announce this server by name via mDNS on its private LAN interface
         #[arg(long, value_name = "NAME")]
         advertise: Option<String>,
@@ -99,10 +109,15 @@ fn init_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn default_server() -> Result<PathBuf> {
-    let path = init_path()?;
+fn config_listen(config: Option<&Path>) -> Result<SocketAddrV4> {
+    config.map_or(Ok(LOOPBACK), connect::config::listen)
+}
+
+fn default_server(config: Option<&Path>) -> Result<PathBuf> {
+    let path = paths::state()?;
     if !path.try_exists()? {
-        connect::init(&path, LOOPBACK)?;
+        let listen = config_listen(config)?;
+        connect::init(&init_path()?, listen)?;
     }
     Ok(path)
 }
@@ -112,7 +127,15 @@ impl Server {
         match self {
             Self::Discover => connect::bonjour::discover(),
             Self::Health { state } => connect::health(&state.map_or_else(paths::state, Ok)?),
-            Self::Init { state, listen } => {
+            Self::Init {
+                state,
+                listen,
+                config,
+            } => {
+                let listen = match listen {
+                    Some(listen) => listen,
+                    None => config_listen(config.as_deref())?,
+                };
                 connect::init(&state.map_or_else(init_path, Ok)?, listen)
             }
             Self::Invite { state, role, out } => {
@@ -123,6 +146,8 @@ impl Server {
             }
             Self::Run {
                 state,
+                config,
+                read_only,
                 advertise,
                 manage_devices,
                 discovery_interface,
@@ -141,7 +166,7 @@ impl Server {
                 let stop = super::shutdown_flag()?;
                 connect::run_with_options(
                     Settings {
-                        state: state.map_or_else(default_server, Ok)?,
+                        state: state.map_or_else(|| default_server(config.as_deref()), Ok)?,
                         metrics_peer,
                         metrics_dir,
                         rig,
@@ -154,6 +179,8 @@ impl Server {
                     },
                     stop,
                     connect::ServerOptions {
+                        config,
+                        read_only,
                         advertise,
                         manage_devices,
                         discovery: Options {

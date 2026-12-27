@@ -118,6 +118,7 @@ pub(crate) struct Player {
     following: Option<follow::Follower>,
     failed: bool,
     release_uncertain: bool,
+    draining: bool,
     closed: bool,
     pub totals: Arc<Counters>,
 }
@@ -158,6 +159,24 @@ impl Player {
         {
             s.playback.stop.store(true, Relaxed);
         }
+    }
+    // Unlike shutdown, withdrawing an approval must not interrupt a session.
+    pub(crate) fn drain(&mut self, draining: bool) {
+        self.draining = draining;
+        if let Some(follower) = &self.following {
+            follower.drain(draining);
+        }
+    }
+    pub(crate) fn seal_group(players: &mut [std::sync::MutexGuard<'_, Player>]) -> bool {
+        for p in players.iter_mut() {
+            if p.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
+                p.finish();
+            }
+            if p.active.is_some() || p.release_uncertain {
+                return false;
+            }
+        }
+        follow::seal_idle(players.iter().filter_map(|p| p.following.as_ref()))
     }
     // Called under the same mutex as start. Old snapshots cannot start again.
     pub(crate) fn retire_if_idle(&mut self, owner: &mut Option<Controller>) -> Result<bool> {
@@ -235,6 +254,7 @@ impl Player {
         self.status();
         ensure!(
             !self.closed
+                && !self.draining
                 && self.active.is_none()
                 && self.following.is_none()
                 && deck.instance == instance,

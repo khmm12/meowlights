@@ -83,15 +83,23 @@ impl Client {
                 401 => "invalid, used, expired or revoked credential",
                 403 if action == "devices" =>
                     "device management requires an operator profile and server --manage-devices",
+                403 if action == "config" =>
+                    "configuration requires an operator profile and server --config; read-only configuration cannot be edited",
                 403 => "role does not permit this operation",
                 404 if action == "devices" =>
                     "device management unavailable; check server version and --manage-devices",
+                404 if action == "config" =>
+                    "configuration unavailable; check server version and --config",
                 404 if action.starts_with("targets/") => "unknown target; check status",
                 404 if matches!(action, "play" | "stop") =>
                     "no unnamed player; use --target with an ID from status",
                 409 if action == "devices" =>
                     "device change rejected; check registered IDs, discovery results, published revision and player status",
+                409 if action == "config" =>
+                    "configuration change rejected; check current revision, read-only status and server log",
                 409 => "player busy, stale session or revision not approved; check status",
+                400 if action == "config" =>
+                    "invalid configuration command or YAML; check arguments and server log",
                 413 => "request too large",
                 503 => "server busy; check status before retrying",
                 _ => "server rejected request; check revision, project or server log",
@@ -120,10 +128,17 @@ impl Client {
 
     /// Fetch all geometries for this session, without selecting a default rig output.
     pub fn setup(&self) -> Result<(Role, Vec<Target>)> {
+        let (role, targets, _) = self.setup_with_config()?;
+        Ok((role, targets))
+    }
+
+    /// Also report whether the server uses declarative configuration instead of legacy assignments.
+    pub fn setup_with_config(&self) -> Result<(Role, Vec<Target>, bool)> {
         let status = self.status(None)?;
         let role = serde_json::from_value(status["role"].clone())?;
+        let config = status.get("config").is_some_and(Value::is_object);
         let Some(items) = status.get("targets") else {
-            return Ok((role, vec![self.geometry(None, &status)?]));
+            return Ok((role, vec![self.geometry(None, &status)?], config));
         };
         let items = items.as_array().context("invalid rig status")?;
         // A managed server may be waiting for its first registration. Don't
@@ -136,7 +151,7 @@ impl Client {
             ensure!(ids.insert(id), "duplicate target ID");
             targets.push(self.geometry(Some(id), item)?);
         }
-        Ok((role, targets))
+        Ok((role, targets, config))
     }
 
     fn geometry(&self, id: Option<&str>, status: &Value) -> Result<Target> {
@@ -170,6 +185,16 @@ impl Client {
             );
         }
         self.request("devices", serde_json::to_value(command)?)
+    }
+    /// Read or update the paired server's YAML configuration as an operator.
+    pub fn config(&self, command: super::config::Command) -> Result<Value> {
+        if let super::config::Command::SetSceneTransition { transition, .. } = &command {
+            ensure!(
+                transition.feather.is_none_or(f64::is_finite),
+                "expected a finite feather"
+            );
+        }
+        self.request("config", serde_json::to_value(command)?)
     }
     pub fn pull(&self, revision: &str) -> Result<Project> {
         ensure!(valid(revision), "invalid revision");

@@ -1,4 +1,5 @@
 mod author;
+mod config;
 mod connected;
 mod device;
 mod export;
@@ -57,6 +58,11 @@ enum Action {
     Server {
         #[command(subcommand)]
         command: connected::Server,
+    },
+    /// Validate, render or edit declarative YAML configuration
+    Config {
+        #[command(subcommand)]
+        command: config::Action,
     },
     /// Discover and register Twinkly controllers locally or through a paired server
     Device(device::Device),
@@ -125,7 +131,7 @@ enum Action {
     /// Build a reviewed local .rs file to ABI v1 WASM (rustc required)
     Build {
         source: PathBuf,
-        /// Validate a spatial transition instead of an effect
+        /// Validate a static mask, or a dynamic shader if source ends in .shader.rs
         #[arg(long)]
         transition: bool,
         #[arg(short, long)]
@@ -228,6 +234,7 @@ fn main() {
 fn run(cmd: Action) -> Result<Value> {
     match cmd {
         Action::Server { command } => command.run(),
+        Action::Config { command } => command.run(),
         Action::Device(device) => device.run(),
         Action::Pair { invite, profile } => meowlights_connect::pair(&invite, &profile),
         Action::Remote {
@@ -441,6 +448,108 @@ mod tests {
                 panic!("accepted mutually exclusive flags: {conflict:?}");
             };
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn config_server_flags_are_opt_in_and_exclude_other_modes() {
+        let run = ["meowlights", "server", "run"];
+        let config = ["--config", "meowlights.yaml"];
+        assert!(
+            Cli::try_parse_from(run.into_iter().chain(config).chain([
+                "--read-only",
+                "--state",
+                "private",
+                "--metrics-dir",
+                "metrics",
+            ]))
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(run.into_iter().chain(["--read-only"])).is_err());
+        for conflict in [
+            &["--manage-devices"][..],
+            &["--rig", "rig.json"],
+            &["--allow", "project.json"],
+            &["--allow-show", "show.json"],
+            &["--fps", "24"],
+            &["--metrics-peer", "127.0.0.1"],
+            &["--map", "map.json"],
+            &["--device", "pin.json"],
+            &["--follow-playlist"],
+        ] {
+            let Err(err) = Cli::try_parse_from(
+                run.into_iter()
+                    .chain(config)
+                    .chain(conflict.iter().copied()),
+            ) else {
+                panic!("accepted mutually exclusive flags: {conflict:?}");
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let init = ["meowlights", "server", "init"];
+        assert!(Cli::try_parse_from(init.into_iter().chain(config)).is_ok());
+        assert!(
+            Cli::try_parse_from(
+                init.into_iter()
+                    .chain(config)
+                    .chain(["--listen", "127.0.0.1:7491"])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn config_commands_require_explicit_edit_fields_and_at_most_one_destination() {
+        let base = ["meowlights", "config"];
+        for args in [
+            &["check"][..],
+            &["render", "--playlist", "winter", "--map", "map.json"],
+            &["get"],
+            &["get", "--config", "meowlights.yaml"],
+            &["get", "--profile", "private"],
+            &[
+                "assign",
+                "--id",
+                "fir",
+                "--playlist",
+                "winter",
+                "--if-revision",
+                "hash",
+            ],
+            &[
+                "set-transition",
+                "--playlist",
+                "winter",
+                "--scene-index",
+                "1",
+                "--type",
+                "cascade",
+                "--duration",
+                "2s",
+                "--feather",
+                "0.35",
+                "--if-revision",
+                "hash",
+            ],
+        ] {
+            Cli::try_parse_from(base.into_iter().chain(args.iter().copied())).unwrap();
+        }
+        for args in [
+            &["get", "--config", "meowlights.yaml", "--profile", "private"][..],
+            &["assign", "--id", "fir", "--playlist", "winter"],
+            &[
+                "set-transition",
+                "--playlist",
+                "winter",
+                "--scene-index",
+                "-1",
+                "--type",
+                "cascade",
+                "--if-revision",
+                "hash",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(args.iter().copied())).is_err());
         }
     }
 

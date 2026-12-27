@@ -24,6 +24,7 @@ done
 ```
 
 - Paths resolve relative to the JSON file. Only load trusted local scores. Each `seconds` includes the incoming `fade_ms`; omitted seed and fade default to zero. A single scene loops without a transition. Both animations advance during every blend, including last → first.
+- [Lua and WASM shaders](config.md) can return their own RGBW. Scene `fade_ms` overrides the global duration, including `0` for a cut.
 - Without `transition`, the fade covers the entire installation at once. A [mask](../transitions/helix.rs) returns the arrival time per point in [0,1] via `meowlights::transition!`. `feather` is the fraction of the fade spent blending each light (strictly between 0 and 1). Masks require two or more scenes and a positive fade.
 - The player precomputes the cycle, so Lua GC and WASM execution stay off the frame clock. A worker checks the score and asset contents every 400 ms. It renders a replacement, rechecks its inputs, then crossfades to its start over half a second. A rejected edit leaves playback running. For multi-file updates, stage versioned assets and atomically replace the score last. Restart for a new map, device or frame rate.
 - Limits: 128 scenes, 1 hour, 8 MiB per asset (including recordings), 32 MiB of assets in total, 64 MiB per rendered cycle. Allow memory for two cycles plus compilation. `--json serve` reports the initial hashes, processed frames, missed slots, maximum send gap and reload count on exit.
@@ -87,7 +88,7 @@ cp examples/library.json library.json
 
 Without a snapshot, run the first two commands only. Review `budget.fits`, free slots and frames. Four extra frames per upload are an estimate, not guaranteed capacity. The planner checks the exact map and WRGB hashes, length and format. The total payload limit is 64 MiB. Never upload an old export after remapping.
 
-**Online plan.** Only for TWS600SPP1 (600) and TWW400SPP (400), RGBW firmware 2.11.0, in `playlist` or `effect` mode with a pinned onboard playlist. Tested against an emulator, not physical hardware. Use the private profile described above. Stop other writers and streamers, including the phone app: login can interrupt their sessions. An exclusive `~/.meowlights/` lock covers only cooperating processes under the same user on this host.
+**Online plan.** The controller must report RGBW (4 bytes per LED), movie capacity, a consistent inventory and the pinned onboard playlist, in `playlist` or `effect` mode. MeowLights checks the device ID, model, firmware and layout against your private profile and map, not a list of supported models. Tested against an emulator, not physical hardware. Stop other writers and streamers, including the phone app: login can interrupt their sessions. The controller lock covers only cooperating processes under the same user on this host.
 
 ```sh
 ./target/release/meowlights --json library plan library.json --map tree.json --device device.json
