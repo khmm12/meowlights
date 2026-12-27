@@ -2,9 +2,11 @@
 mod geometry;
 mod guest;
 mod lua;
+mod transition;
 use anyhow::{Result, ensure};
 pub use geometry::Layout;
 pub use guest::arrival;
+pub use transition::{Shader, mask};
 
 impl Layout {
     pub fn leds(&self) -> usize {

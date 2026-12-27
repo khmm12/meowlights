@@ -1,4 +1,4 @@
-//! One isolated Lua state per effect, shared by all sites and frames of that effect.
+//! One isolated Lua state per asset, shared by its sites and frames.
 use anyhow::{Context, Result, bail, ensure};
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, chunk::ChunkMode,
@@ -12,6 +12,129 @@ fn reset_budget(vm: &Lua) -> Result<()> {
     )?;
     Ok(())
 }
+
+fn sandbox(source: &[u8], kind: &str) -> Result<(Lua, Function)> {
+    ensure!(source.len() <= 256 * 1024, "Lua source exceeds 256 KiB");
+    let vm = Lua::new_with(StdLib::MATH, LuaOptions::default())?;
+    vm.set_memory_limit(8 << 20)?;
+    let env = vm.create_table()?;
+    let math: Table = vm.globals().get("math")?;
+    math.raw_remove("random")?;
+    math.raw_remove("randomseed")?;
+    env.set("math", math)?;
+    reset_budget(&vm)?;
+    let sample = vm
+        .load(source)
+        .set_name(format!("{kind}.lua"))
+        .set_mode(ChunkMode::Text)
+        .set_environment(env)
+        .call::<Function>(())
+        .with_context(|| format!("Lua {kind} must return a function"))?;
+    Ok((vm, sample))
+}
+
+// Test arity in Lua before collecting returns into a host MultiValue. Even a
+// guest producing a huge return list cannot allocate a host vector of its size.
+fn exact_returns(vm: &Lua, sample: Function, count: u8) -> Result<Function> {
+    let select: Function = vm.globals().get("select")?;
+    Ok(vm
+        .load(
+            "local sample, select, count = ...
+            local function check(...)
+                if select('#', ...) == count then return ... end
+            end
+            return function(...) return check(sample(...)) end",
+        )
+        .set_environment(vm.create_table()?)
+        .call((sample, select, count))?)
+}
+
+fn finite_number(value: Value) -> Option<f64> {
+    match value {
+        Value::Integer(n) => Some(n as f64),
+        Value::Number(v) if v.is_finite() => Some(v),
+        _ => None,
+    }
+}
+
+pub(crate) fn mask(source: &[u8], sites: &[[f32; 4]]) -> Result<Vec<f32>> {
+    let (vm, sample) = sandbox(source, "mask")?;
+    let sample = exact_returns(&vm, sample, 1)?;
+    reset_budget(&vm)?;
+    sites
+        .iter()
+        .enumerate()
+        .map(|(i, &[x, y, z, u])| {
+            let value = sample
+                .call::<Value>((x, y, z, u))
+                .with_context(|| format!("Lua mask at site {i}"))?;
+            let arrival = finite_number(value)
+                .filter(|v| (0.0..=1.0).contains(v))
+                .with_context(|| {
+                    format!("Lua mask must return one finite number in [0,1] at site {i}")
+                })?;
+            Ok(arrival as f32)
+        })
+        .collect()
+}
+
+pub(crate) struct Shader {
+    sample: Function,
+    vm: Lua,
+    from: Table,
+    to: Table,
+    colors: Vec<u8>,
+}
+
+impl Shader {
+    pub(crate) fn open(source: &[u8], count: usize) -> Result<Self> {
+        let (vm, sample) = sandbox(source, "shader")?;
+        Ok(Self {
+            sample: exact_returns(&vm, sample, 4)?,
+            from: vm.create_table_with_capacity(0, 4)?,
+            to: vm.create_table_with_capacity(0, 4)?,
+            vm,
+            colors: vec![0; count * 4],
+        })
+    }
+
+    pub(crate) fn frame(
+        &mut self,
+        sites: &[[f32; 4]],
+        progress: f32,
+        inputs: &[[u8; 8]],
+    ) -> Result<&[u8]> {
+        reset_budget(&self.vm)?;
+        let colors = self.colors.as_chunks_mut::<4>().0;
+        for (i, ((&[x, y, z, u], pair), color)) in sites.iter().zip(inputs).zip(colors).enumerate()
+        {
+            // These inputs are borrowed by the sample: reuse two tables even
+            // on large layouts, refreshing their channels on every call.
+            for (j, key) in ["r", "g", "b", "w"].into_iter().enumerate() {
+                self.from.raw_set(key, pair[j])?;
+                self.to.raw_set(key, pair[j + 4])?;
+            }
+            let values = self
+                .sample
+                .call::<MultiValue>((x, y, z, u, progress, &self.from, &self.to))
+                .with_context(|| format!("Lua shader at site {i}"))?;
+            ensure!(
+                values.len() == 4,
+                "Lua shader must return four channels (r, g, b, w) at site {i}"
+            );
+            for (dst, value) in color.iter_mut().zip(values) {
+                let code = finite_number(value)
+                    .filter(|v| (0.0..=255.0).contains(v))
+                    .with_context(|| {
+                        format!("Lua shader channels must be finite numbers in [0,255] at site {i}")
+                    })?;
+                *dst = code.round() as u8;
+            }
+        }
+        Ok(&self.colors)
+    }
+}
+
 pub(crate) struct Effect {
     shade: Function,
     vm: Lua,
@@ -19,22 +142,7 @@ pub(crate) struct Effect {
 }
 impl Effect {
     pub(crate) fn open(source: &[u8], count: usize) -> Result<Self> {
-        ensure!(source.len() <= 256 * 1024, "Lua source exceeds 256 KiB");
-        let vm = Lua::new_with(StdLib::MATH, LuaOptions::default())?;
-        vm.set_memory_limit(8 << 20)?;
-        let env = vm.create_table()?;
-        let math: Table = vm.globals().get("math")?;
-        math.raw_remove("random")?;
-        math.raw_remove("randomseed")?;
-        env.set("math", math)?;
-        reset_budget(&vm)?;
-        let shade = vm
-            .load(source)
-            .set_name("effect.lua")
-            .set_mode(ChunkMode::Text)
-            .set_environment(env)
-            .call::<Function>(())
-            .context("Lua effect must return a function")?;
+        let (vm, shade) = sandbox(source, "effect")?;
         Ok(Self {
             shade,
             vm,
@@ -58,10 +166,8 @@ impl Effect {
                 "Lua must return four channels (r, g, b, w)"
             );
             for (dst, value) in color.iter_mut().zip(values) {
-                let code = match value {
-                    Value::Integer(n) => n as f64,
-                    Value::Number(v) if v.is_finite() => v,
-                    _ => bail!("expected finite numeric Lua channels at site {i}"),
+                let Some(code) = finite_number(value) else {
+                    bail!("expected finite numeric Lua channels at site {i}");
                 };
                 *dst = code.round() as u8;
             }

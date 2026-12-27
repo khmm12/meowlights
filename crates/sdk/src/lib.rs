@@ -27,7 +27,7 @@ impl Rgbw {
     }
 }
 
-// Own both buffers for the instance lifetime. No host pointers or JS glue.
+// Own buffers for the instance lifetime. No host pointers or JS glue.
 #[cfg(target_arch = "wasm32")]
 pub mod abi {
     use super::*;
@@ -37,7 +37,10 @@ pub mod abi {
         points: Vec<Point>,
         colors: Vec<Rgbw>,
     }
-    thread_local! { static STATE: RefCell<Buffers> = RefCell::default(); }
+    thread_local! {
+        static STATE: RefCell<Buffers> = RefCell::default();
+        static SHADER_INPUTS: RefCell<Vec<[Rgbw; 2]>> = const { RefCell::new(Vec::new()) };
+    }
     pub fn prepare(count: u32) -> *mut Point {
         STATE.with_borrow_mut(|b| {
             b.points.resize(count as usize, Point::default());
@@ -51,6 +54,25 @@ pub mod abi {
                 *dst = sample(*p, clock);
             }
             b.colors.as_ptr()
+        })
+    }
+
+    pub fn shader_inputs() -> *mut [Rgbw; 2] {
+        let count = STATE.with_borrow(|b| b.points.len());
+        SHADER_INPUTS.with_borrow_mut(|inputs| {
+            inputs.resize(count, [Rgbw::default(); 2]);
+            inputs.as_mut_ptr()
+        })
+    }
+
+    pub fn blend(progress: f32, sample: impl Fn(Point, f32, Rgbw, Rgbw) -> Rgbw) -> *const Rgbw {
+        STATE.with_borrow_mut(|b| {
+            SHADER_INPUTS.with_borrow(|inputs| {
+                for ((dst, &point), &[from, to]) in b.colors.iter_mut().zip(&b.points).zip(inputs) {
+                    *dst = sample(point, progress, from, to);
+                }
+                b.colors.as_ptr()
+            })
         })
     }
 }
@@ -90,6 +112,30 @@ macro_rules! transition {
             SITES.with_borrow(|p|FIELD.with_borrow_mut(|f|{
                 f.clear(); f.extend(p.iter().copied().map($arrival));f.as_ptr()
             }))
+        }
+    };
+}
+
+/// Shade an incoming transition as `fn(Point, f32, Rgbw, Rgbw) -> Rgbw`.
+/// The arguments are site, linear progress in [0,1], outgoing and incoming RGBW.
+#[macro_export]
+macro_rules! shader {
+    ($sample:path) => {
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ml_prepare_v1(count: u32) -> *mut $crate::Point {
+            $crate::abi::prepare(count)
+        }
+        // A persistent array with one outgoing/incoming RGBW pair per site.
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ml_shader_inputs_v1() -> *mut [$crate::Rgbw; 2] {
+            $crate::abi::shader_inputs()
+        }
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ml_shader_v1(progress: f32) -> *const $crate::Rgbw {
+            $crate::abi::blend(progress, $sample)
         }
     };
 }

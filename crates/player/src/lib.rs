@@ -3,8 +3,11 @@ mod playback;
 mod recording;
 #[cfg(test)]
 mod recording_tests;
+mod transition;
+#[cfg(test)]
+mod transition_tests;
 use anyhow::{Context, Result, ensure};
-use meowlights_core::{Layout, Renderer, arrival};
+use meowlights_core::{Layout, Renderer};
 pub use playback::{FrozenCycle, Stats, play, play_frozen, play_frozen_observed};
 use recording::Recording;
 pub use recording::layout_fingerprint;
@@ -16,6 +19,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+pub use transition::TransitionAsset;
+use transition::{Blend, Transition};
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -31,13 +36,9 @@ struct Scene {
     seconds: u32,
     #[serde(default)]
     seed: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fade_ms: Option<u32>,
     transition: Option<Transition>,
-}
-#[derive(Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Transition {
-    file: PathBuf,
-    feather: f64,
 }
 
 impl Score {
@@ -45,12 +46,23 @@ impl Score {
         self.scenes.iter().map(|s| u64::from(s.seconds)).sum()
     }
     fn check_project_names(&self) -> Result<()> {
+        let transitions: std::collections::BTreeSet<_> = self
+            .scenes
+            .iter()
+            .filter_map(|s| s.transition.as_ref().map(|t| t.file.as_path()))
+            .collect();
         for scene in &self.scenes {
-            let check = |p: &Path, mask: bool| -> Result<()> {
+            let check = |p: &Path, transition: bool| -> Result<()> {
                 let key = p.to_str().context("invalid name")?;
                 ensure!(
-                    !key.contains(['/', '\\']) && key.ends_with(".mask.wasm") == mask,
-                    "expected a flat effect name or .mask.wasm transition"
+                    !key.contains(['/', '\\'])
+                        && if transition {
+                            TransitionAsset::of(p).is_some()
+                        } else {
+                            // Only .mask.wasm was reserved in portable v1 projects.
+                            !key.ends_with(".mask.wasm") && !transitions.contains(p)
+                        },
+                    "expected a flat effect name or a .mask.lua, .mask.wasm, .shader.lua or .shader.wasm transition: {key}"
                 );
                 Ok(())
             };
@@ -79,11 +91,16 @@ struct FileScene {
     seconds: u32,
     #[serde(default)]
     seed: u32,
+    fade_ms: Option<u32>,
     transition: Option<Transition>,
     fps: Option<u32>,
     layout: Option<String>,
 }
 impl FileScene {
+    fn fade_ms(&self, default: u32) -> u32 {
+        self.fade_ms.unwrap_or(default)
+    }
+
     fn check_source(&self) -> Result<()> {
         if self.file.extension().is_some_and(|ext| ext == "wrgb") {
             ensure!(
@@ -163,17 +180,20 @@ impl Snapshot {
         );
         let mut assets = BTreeMap::new();
         let mut budget = 32 << 20;
-        for scene in &score.scenes {
+        for (i, scene) in score.scenes.iter().enumerate() {
             scene.check_source()?;
+            let fade = scene.fade_ms(score.fade_ms);
             ensure!(
-                (1..=3600).contains(&scene.seconds) && score.fade_ms <= scene.seconds * 1000,
-                "invalid scene length or fade"
+                (1..=3600).contains(&scene.seconds) && fade <= scene.seconds * 1000,
+                "scenes[{i}]: invalid scene length or fade"
             );
             if let Some(t) = &scene.transition {
                 ensure!(
-                    score.fade_ms > 0 && score.scenes.len() > 1 && t.feather > 0. && t.feather < 1.,
-                    "transition needs a fade, two scenes and 0 < feather < 1"
+                    fade > 0 && score.scenes.len() > 1,
+                    "scenes[{i}].transition needs a positive fade and at least two scenes"
                 );
+                t.check()
+                    .with_context(|| format!("scenes[{i}].transition"))?;
             }
             for name in std::iter::once(&scene.file).chain(scene.transition.iter().map(|t| &t.file))
             {
@@ -226,23 +246,20 @@ impl Snapshot {
             }
             .with_context(|| format!("load {}", s.file.display()))
         };
-        let fade_ns = if scenes.len() == 1 {
-            0
-        } else {
-            u64::from(self.score.fade_ms) * 1_000_000
-        };
         // Keep the outgoing source alive through its tail. Mix last -> first after
         // rendering the last dwell, so state is never reconstructed by seeking.
         let blend = |i: usize, mut old: Source<'_>, frames: &mut [u8]| -> Result<()> {
-            if fade_ns == 0 {
+            let scene = &scenes[i];
+            let fade_ns = u64::from(scene.fade_ms(self.score.fade_ms)) * 1_000_000;
+            if fade_ns == 0 || scenes.len() == 1 {
                 return Ok(());
             }
+            ensure!(!cancel(), "render cancelled");
             let prev = &scenes[(i + scenes.len() - 1) % scenes.len()];
-            let field = scenes[i]
-                .transition
-                .as_ref()
-                .map(|t| arrival(map, &self.assets[&t.file]).map(|a| (a, t.feather)))
-                .transpose()?;
+            let mut effect = match &scene.transition {
+                Some(t) => t.open(map, &self.assets[&t.file])?,
+                None => Blend::Crossfade,
+            };
             for (k, frame) in frames.chunks_exact_mut(stride).enumerate() {
                 let ns = k as u64 * 1_000_000_000 / u64::from(fps);
                 if ns >= fade_ns {
@@ -251,20 +268,9 @@ impl Snapshot {
                 ensure!(!cancel(), "render cancelled");
                 let outgoing =
                     old.sample(u64::from(prev.seconds) * 1_000_000_000 + ns, prev.seed)?;
-                let f = ns as f64 / fade_ns as f64;
-                for (j, (dst, src)) in frame
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(outgoing.as_chunks::<4>().0)
-                    .enumerate()
-                {
-                    let phase = match &field {
-                        None => f,
-                        Some((a, w)) => (f - (1. - w) * f64::from(a[j])) / w,
-                    };
-                    mix(dst, src, phase);
-                }
+                effect
+                    .apply(ns as f64 / fade_ns as f64, outgoing, frame)
+                    .with_context(|| format!("scenes[{i}].transition frame {k}"))?;
             }
             Ok(())
         };
@@ -285,19 +291,13 @@ impl Snapshot {
         if let Some(last) = previous {
             blend(0, last, &mut data)?;
         }
+        ensure!(!cancel(), "render cancelled");
         Ok(Cycle {
             data,
             stride,
             fps,
             id: self.id,
         })
-    }
-}
-fn mix(dst: &mut [u8], old: &[u8], phase: f64) {
-    let t = phase.clamp(0., 1.);
-    let w = t * t * (3. - 2. * t);
-    for (d, &o) in dst.iter_mut().zip(old) {
-        *d = ((1. - w) * f64::from(o) + w * f64::from(*d) + 0.5) as u8;
     }
 }
 pub struct Cycle {

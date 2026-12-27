@@ -1,8 +1,8 @@
 use super::{Render, Score, Target, bounded, digest, save, video};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use meowlights_core::{Renderer, arrival};
-use meowlights_player::Snapshot;
+use meowlights_core::{Renderer, Shader, mask};
+use meowlights_player::{Snapshot, TransitionAsset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -68,7 +68,7 @@ fn decode(name: &str, source: &str) -> Result<Vec<u8>> {
         ensure!(wasm.starts_with(b"\0asm"), "expected WASM magic");
         Ok(wasm)
     } else {
-        bail!("expected .lua, .wasm or .mask.wasm")
+        bail!("expected .lua or .wasm (optionally with .mask or .shader)")
     }
 }
 impl Project {
@@ -111,12 +111,22 @@ impl Project {
     }
     pub fn validate(target: &Target, name: &str, source: &str) -> Result<Value> {
         let bytes = decode(name, source)?;
-        if name.ends_with(".mask.wasm") {
-            arrival(&target.map, &bytes)?;
-        } else {
-            Renderer::from_asset(&target.map, Path::new(name), &bytes)?
-                .0
-                .sample(0, 42)?;
+        let path = Path::new(name);
+        match TransitionAsset::of(path) {
+            Some(TransitionAsset::Mask) => {
+                mask(&target.map, path, &bytes)?;
+            }
+            Some(TransitionAsset::Shader) => {
+                let mut shader = Shader::open(&target.map, path, &bytes)?;
+                let from = [4, 1, 2, 3].repeat(target.map.leds());
+                let mut to = [8, 5, 6, 7].repeat(target.map.leds());
+                shader.blend(0.5, &from, &mut to)?;
+            }
+            None => {
+                Renderer::from_asset(&target.map, path, &bytes)?
+                    .0
+                    .sample(0, 42)?;
+            }
         }
         Ok(json!({"ok":true,"name":name,"sha256":digest(&bytes)}))
     }
@@ -128,14 +138,16 @@ impl Project {
     pub fn set_playlist(&mut self, score: Score) {
         self.playlist = Some(score);
     }
-    pub fn check_video_budget(&self, fps: u32) -> Result<()> {
-        let seconds = self
+    pub fn seconds(&self) -> Result<u64> {
+        Ok(self
             .playlist
             .as_ref()
             .context("project needs a playlist")?
-            .seconds();
+            .seconds())
+    }
+    pub fn check_video_budget(&self, fps: u32) -> Result<()> {
         ensure!(
-            seconds.saturating_mul(u64::from(fps)) <= 3600,
+            self.seconds()?.saturating_mul(u64::from(fps)) <= 3600,
             "MCP video limit is 3600 frames; lower fps, shorten the show or use project CLI"
         );
         Ok(())
@@ -322,6 +334,160 @@ mod tests {
             r#"{"version":1,"effects":{"a.lua":"1"},"device":"private"}"#,
         ] {
             assert!(Project::parse(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
+    #[test]
+    fn legacy_project_keeps_revision_and_wire_hashes() {
+        // Baseline from 0.9 on the built-in layout, at 30 fps.
+        let project = Project::parse(include_bytes!("../../../examples/winter.meow.json")).unwrap();
+        let render = project
+            .render(&Target::open(None).unwrap(), 30, None)
+            .unwrap();
+        assert_eq!(
+            render.info["revision"],
+            "505dcb6e25fb82d276d4e2a17ddd90ffd055229d7e1713a1455cc53a07efd1cd"
+        );
+        assert_eq!(
+            render.info["score_sha256"],
+            "6cc7c00bc47afe0cc8edc3c58a67d9240f7e697eb0b27b76082f4fadef939829"
+        );
+        assert_eq!(
+            render.info["wire_sha256"],
+            "c3f25df50503c46734803b01284c4868c49586eb11f11cb8ca1d6615dc21ea42"
+        );
+    }
+    #[test]
+    fn legacy_wasm_mask_keeps_hashes_and_matches_lua() {
+        let target = Target::from_capture(
+            br#"{"source":"2d","synthesized":false,"coordinates":[{"x":1,"y":1},{"x":0,"y":0},{"x":1,"y":1}]}"#,
+            true,
+        ).unwrap();
+        // ABI v1 test mask: prepare returns 16; the mask returns [1, 0] at address 128.
+        const WASM: &str = "AGFzbQEAAAABCgJgAX8Bf2AAAX8DAwIAAQUDAQABBy0DBm1lbW9yeQIADW1sX3ByZXBhcmVfdjEAABBtbF90cmFuc2l0aW9uX3YxAAEKDAIEAEEQCwUAQYABCwsPAQBBgAELCAAAgD8AAAAA";
+        let render = |name: &str, source: &str| {
+            let raw = json!({
+                "version": 1,
+                "effects": {
+                    "a.lua":"return function(x,y,z,u,t) return 40*t,10,20,30 end",
+                    "b.lua":"return function(x,y,z,u,t) return 100+40*t,50,60,70 end",
+                    name: source
+                },
+                "playlist": {"fade_ms":750,"scenes":[
+                    {"file":"a.lua","seconds":1,"transition":{"file":name,"feather":0.5}},
+                    {"file":"b.lua","seconds":1}
+                ]}
+            });
+            Project::validate(&target, name, source).unwrap();
+            Project::parse(&serde_json::to_vec(&raw).unwrap())
+                .unwrap()
+                .render(&target, 4, None)
+                .unwrap()
+        };
+        let wasm = render("rise.mask.wasm", WASM);
+        let lua = render("rise.mask.lua", "return function(x,y) return 1-y end");
+        assert_eq!(
+            wasm.info["revision"],
+            "bc96e24f79bb7107a0a70a48024d9ca1246a0af63cd2870e8c9a9a548241cf7a"
+        );
+        assert_eq!(
+            wasm.info["wire_sha256"],
+            "25c713237eb8c73bdc19a98ed933e97340ec79df9be7c02f78ef78d617c1c0dd"
+        );
+        assert_ne!(wasm.info["revision"], lua.info["revision"]);
+        assert_eq!(wasm.data, lua.data);
+    }
+    #[test]
+    fn legacy_effects_with_new_transition_suffixes_still_render() {
+        let target = Target::open(None).unwrap();
+        for name in ["aurora.shader.lua", "wave.mask.lua"] {
+            let raw = json!({"version":1,"effects":{(name):"return function() return 1,2,3,4 end"},
+                "playlist":{"scenes":[{"file":name,"seconds":1}]}});
+            let p = Project::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            let show = p.render(&target, 4, None).unwrap();
+            let preview = p.render(&target, 4, Some((name, 1, 0))).unwrap();
+            assert_eq!(show.data, preview.data);
+        }
+    }
+    #[test]
+    fn portable_transitions_roundtrip_and_validate() {
+        let mut raw = json!({
+            "version": 1,
+            "effects": {
+                "a.lua":"return function() return 1,2,3,4 end",
+                "rise.mask.lua":"return function(x,y) return y end",
+                "dawn.shader.lua":"return function(x,y,z,u,p,from,to) return from.r,to.g,p*40,to.w end"
+            },
+            "playlist": {"scenes":[
+                {"file":"a.lua","seconds":1,"fade_ms":600,"transition":{"file":"rise.mask.lua","feather":0.25}},
+                {"file":"a.lua","seconds":2,"fade_ms":1000,"transition":{"file":"dawn.shader.lua"}},
+                {"file":"a.lua","seconds":1,"fade_ms":0},
+                {"file":"a.lua","seconds":1}
+            ]}
+        });
+        let parse = |value: &Value| Project::parse(&serde_json::to_vec(value).unwrap());
+        let p = parse(&raw).unwrap();
+        let canonical = p.canonical().unwrap();
+        let again = Project::parse(&canonical).unwrap();
+        assert_eq!(again.canonical().unwrap(), canonical);
+        assert_eq!(p.seconds().unwrap(), 5);
+        let target = Target::open(None).unwrap();
+        for name in ["rise.mask.lua", "dawn.shader.lua"] {
+            let source = p.source(name).unwrap();
+            assert_eq!(
+                Project::validate(&target, name, source).unwrap()["sha256"],
+                digest(source.as_bytes())
+            );
+            assert!(p.render(&target, 4, Some((name, 1, 0))).is_err());
+        }
+        let render = p.render(&target, 4, None).unwrap();
+        assert_eq!(render.info["frames"], 20);
+        let scenes = &p.describe().unwrap()["playlist"]["scenes"];
+        assert_eq!(scenes[1]["transition"], json!({"file":"dawn.shader.lua"}));
+        assert_eq!(scenes[2]["fade_ms"], 0);
+        assert!(scenes[3].get("fade_ms").is_none());
+
+        for (i, field, invalid) in [
+            (0, "transition", json!({"file":"rise.mask.lua"})),
+            (0, "transition", json!({"file":"rise.mask.lua","feather":0})),
+            (0, "transition", json!({"file":"a.lua","feather":0.5})),
+            (
+                1,
+                "transition",
+                json!({"file":"dawn.shader.lua","feather":0.5}),
+            ),
+            (
+                1,
+                "transition",
+                json!({"file":"dawn.shader.lua","feather":null}),
+            ),
+            (1, "fade_ms", json!(0)),
+            (1, "fade_ms", json!(2001)),
+            (2, "file", json!("dawn.shader.lua")),
+            (2, "file", json!("rise.mask.lua")),
+        ] {
+            let old = std::mem::replace(&mut raw["playlist"]["scenes"][i][field], invalid);
+            assert!(parse(&raw).is_err(), "{raw}");
+            raw["playlist"]["scenes"][i][field] = old;
+        }
+        raw["playlist"] = Value::Null;
+        assert!(parse(&raw).unwrap().seconds().is_err());
+    }
+    #[test]
+    fn shader_validation_runs_at_midpoint() {
+        let target = Target::open(None).unwrap();
+        for (body, valid) in [
+            (
+                "if p~=0.5 or from.r==to.r then return nil end return from.r,to.g,0,0",
+                true,
+            ),
+            ("return 0,0,0,1/0", false),
+            ("while true do end", false),
+        ] {
+            let source = format!("return function(x,y,z,u,p,from,to) {body} end");
+            assert_eq!(
+                Project::validate(&target, "x.shader.lua", &source).is_ok(),
+                valid
+            );
         }
     }
     #[test]

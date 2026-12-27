@@ -1,4 +1,4 @@
-use super::{Cycle, Snapshot, mix};
+use super::{Cycle, Snapshot, transition::mix};
 use anyhow::{Result, ensure};
 use meowlights_core::Layout;
 use std::{

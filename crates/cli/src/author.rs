@@ -65,13 +65,25 @@ pub fn build(source: &Path, out: &Path, transition: bool) -> Result<Vec<u8>> {
     let dir = tmp.path();
     let sdk = dir.join("sdk.rs");
     let lib = dir.join("libmeowlights.rlib");
-    let wasm = dir.join("effect.wasm");
+    let shader = transition
+        && source
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".shader.rs"));
+    let wasm = dir.join(if shader {
+        "effect.shader.wasm"
+    } else {
+        "effect.wasm"
+    });
     fs::write(&sdk, include_bytes!("../../sdk/src/lib.rs"))?;
     compile(&sdk, &lib, "meowlights", None)?;
     compile(&source.canonicalize()?, &wasm, "effect", Some(&lib))?;
     let code = super::bounded(&wasm)?;
     let map = Layout::parse(super::DEMO)?;
-    if transition {
+    if shader {
+        let from = [0, 64, 96, 128].repeat(map.leds());
+        let mut to = [64, 128, 96, 0].repeat(map.leds());
+        meowlights_core::Shader::open(&map, &wasm, &code)?.blend(0.5, &from, &mut to)?;
+    } else if transition {
         meowlights_core::arrival(&map, &code)?;
     } else {
         Renderer::new(&map, &code)?.sample(0, 42)?;

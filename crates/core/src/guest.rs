@@ -3,6 +3,8 @@ use wasmi::{
     Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
 };
 
+const FUEL: u64 = 20_000_000;
+
 pub struct Effect {
     store: Store<StoreLimits>,
     mem: Memory,
@@ -28,7 +30,7 @@ fn prepare(
             .build(),
     );
     store.limiter(|s| s);
-    store.set_fuel(20_000_000)?;
+    store.set_fuel(FUEL)?;
     let guest = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
     let mem = guest
         .get_memory(&store, "memory")
@@ -49,7 +51,7 @@ fn prepare(
 pub fn arrival(layout: &crate::Layout, code: &[u8]) -> Result<Vec<f32>> {
     let (mut store, mem, guest) = prepare(code, layout.sites())?;
     let mask = guest.get_typed_func::<(), i32>(&store, "ml_transition_v1")?;
-    store.set_fuel(20_000_000)?;
+    store.set_fuel(FUEL)?;
     let ptr = mask.call(&mut store, ())?;
     ensure!(ptr > 0 && ptr % 4 == 0, "bad arrival pointer");
     let start = ptr as usize;
@@ -81,7 +83,7 @@ impl Effect {
         })
     }
     pub fn frame(&mut self, us: u64, seed: u32) -> Result<&[u8]> {
-        self.store.set_fuel(20_000_000)?;
+        self.store.set_fuel(FUEL)?;
         let ptr = self.draw.call(&mut self.store, (us as i64, seed as i32))?;
         ensure!(ptr > 0, "bad colors pointer");
         let pos = ptr as usize;
@@ -89,5 +91,49 @@ impl Effect {
             .data(&self.store)
             .get(pos..pos + self.bytes)
             .context("colors outside guest memory")
+    }
+}
+
+pub(crate) struct Shader {
+    store: Store<StoreLimits>,
+    mem: Memory,
+    shade: TypedFunc<f32, i32>,
+    inputs: usize,
+    bytes: usize,
+}
+
+impl Shader {
+    pub(crate) fn open(code: &[u8], sites: &[[f32; 4]]) -> Result<Self> {
+        let (mut store, mem, guest) = prepare(code, sites)?;
+        let input_buffer = guest.get_typed_func::<(), i32>(&store, "ml_shader_inputs_v1")?;
+        let shade = guest.get_typed_func::<f32, i32>(&store, "ml_shader_v1")?;
+        let ptr = input_buffer.call(&mut store, ())?;
+        ensure!(ptr > 0, "bad shader inputs pointer");
+        let inputs = ptr as usize;
+        let bytes = sites.len() * 4;
+        ensure!(
+            inputs + bytes * 2 <= mem.data(&store).len(),
+            "shader inputs outside guest memory"
+        );
+        Ok(Self {
+            store,
+            mem,
+            shade,
+            inputs,
+            bytes,
+        })
+    }
+
+    pub(crate) fn frame(&mut self, progress: f32, inputs: &[[u8; 8]]) -> Result<&[u8]> {
+        self.mem
+            .write(&mut self.store, self.inputs, inputs.as_flattened())?;
+        self.store.set_fuel(FUEL)?;
+        let ptr = self.shade.call(&mut self.store, progress)?;
+        ensure!(ptr > 0, "bad shader colors pointer");
+        let start = ptr as usize;
+        self.mem
+            .data(&self.store)
+            .get(start..start + self.bytes)
+            .context("shader colors outside guest memory")
     }
 }
