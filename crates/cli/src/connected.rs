@@ -1,31 +1,37 @@
+use crate::{device::fixture_ports, paths};
 use anyhow::{Result, ensure};
 use clap::Subcommand;
 use meowlights_connect::{self as connect, Client, Role, Settings};
 use meowlights_studio::{Project, bounded, save};
+use meowlights_twinkly::discovery::Options;
 use serde_json::{Value, json};
 use std::{
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
 };
 
+const LOOPBACK: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7491);
+
 #[derive(Subcommand)]
 pub enum Server {
+    /// Browse local mDNS advertisements without pairing or trusting any server
+    Discover,
     /// Generate an HTTPS identity for a fixed private IPv4 address
     Init {
         #[arg(long)]
-        state: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7491")]
+        state: Option<PathBuf>,
+        #[arg(long, default_value_t = LOOPBACK)]
         listen: SocketAddrV4,
     },
     /// Probe the configured HTTPS server with its pinned certificate
     Health {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
     },
     /// Create a private one-use invitation valid for ten minutes
     Invite {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
         #[arg(long, default_value = "reader", help = "reader, author or operator")]
         role: Role,
         #[arg(short, long)]
@@ -34,13 +40,28 @@ pub enum Server {
     /// Permanently disable an invitation or paired profile by grant ID
     Revoke {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
         id: String,
     },
-    /// Run a private HTTPS library and player. Simulated playback unless --device is set
+    /// Run a private HTTPS library and player. New default state listens on loopback
     Run {
+        /// Existing server state (omit to use or initialize the platform default)
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
+        /// Announce this server by name via mDNS on its private LAN interface
+        #[arg(long, value_name = "NAME")]
+        advertise: Option<String>,
+        /// Allow paired operators to discover, register and assign controllers
+        #[arg(long, conflicts_with_all = ["rig", "map", "device", "allow", "allow_show", "follow_playlist"])]
+        manage_devices: bool,
+        /// Restrict Twinkly discovery to this local IPv4 interface
+        #[arg(long, requires = "manage_devices")]
+        discovery_interface: Option<Ipv4Addr>,
+        /// Query one private Twinkly IPv4 address instead of broadcasting
+        #[arg(long, requires = "manage_devices")]
+        discovery_address: Option<Ipv4Addr>,
+        #[arg(long, hide = true, requires = "manage_devices", value_parser = fixture_ports)]
+        discovery_fixture: Option<(u16, u16, u16)>,
         /// Allow GET /metrics from this exact private IPv4 address only
         #[arg(long)]
         metrics_peer: Option<std::net::Ipv4Addr>,
@@ -69,15 +90,44 @@ pub enum Server {
         fps: u32,
     },
 }
+
+fn init_path() -> Result<PathBuf> {
+    let path = paths::state()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
+fn default_server() -> Result<PathBuf> {
+    let path = init_path()?;
+    if !path.try_exists()? {
+        connect::init(&path, LOOPBACK)?;
+    }
+    Ok(path)
+}
+
 impl Server {
     pub fn run(self) -> Result<Value> {
         match self {
-            Self::Health { state } => connect::health(&state),
-            Self::Init { state, listen } => connect::init(&state, listen),
-            Self::Invite { state, role, out } => connect::invite(&state, role, &out),
-            Self::Revoke { state, id } => connect::revoke(&state, &id),
+            Self::Discover => connect::bonjour::discover(),
+            Self::Health { state } => connect::health(&state.map_or_else(paths::state, Ok)?),
+            Self::Init { state, listen } => {
+                connect::init(&state.map_or_else(init_path, Ok)?, listen)
+            }
+            Self::Invite { state, role, out } => {
+                connect::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
+            }
+            Self::Revoke { state, id } => {
+                connect::revoke(&state.map_or_else(paths::state, Ok)?, &id)
+            }
             Self::Run {
                 state,
+                advertise,
+                manage_devices,
+                discovery_interface,
+                discovery_address,
+                discovery_fixture,
                 metrics_peer,
                 metrics_dir,
                 rig,
@@ -89,9 +139,9 @@ impl Server {
                 fps,
             } => {
                 let stop = super::shutdown_flag()?;
-                connect::run(
+                connect::run_with_options(
                     Settings {
-                        state,
+                        state: state.map_or_else(default_server, Ok)?,
                         metrics_peer,
                         metrics_dir,
                         rig,
@@ -103,6 +153,15 @@ impl Server {
                         fps,
                     },
                     stop,
+                    connect::ServerOptions {
+                        advertise,
+                        manage_devices,
+                        discovery: Options {
+                            interface: discovery_interface,
+                            address: discovery_address,
+                            fixture: discovery_fixture,
+                        },
+                    },
                 )
             }
         }

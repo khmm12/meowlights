@@ -29,11 +29,18 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod managed;
 mod metrics;
 mod rig;
 #[cfg(test)]
 mod tests;
 
+#[derive(Default)]
+pub struct ServerOptions {
+    pub advertise: Option<String>,
+    pub manage_devices: bool,
+    pub discovery: meowlights_twinkly::discovery::Options,
+}
 pub struct Settings {
     pub metrics_dir: Option<PathBuf>,
     pub metrics_peer: Option<std::net::Ipv4Addr>,
@@ -52,7 +59,8 @@ struct Service {
     metrics_peer: Option<std::net::Ipv4Addr>,
     fps: u32,
     state: PathBuf,
-    outputs: Vec<Output>,
+    outputs: Vec<Arc<Output>>,
+    managed: Option<managed::Managed>,
     limit: Arc<Semaphore>,
     stop_slots: Arc<Semaphore>,
     status_slots: Arc<Semaphore>,
@@ -91,7 +99,8 @@ impl Service {
         let outputs = rig::load(&settings)?;
         Ok(Self {
             shutdown,
-            outputs,
+            outputs: outputs.into_iter().map(Arc::new).collect(),
+            managed: None,
             metrics_dir: settings.metrics_dir,
             metrics_peer: settings.metrics_peer,
             fps: settings.fps,
@@ -106,19 +115,26 @@ impl Service {
     fn library(&self) -> &Workspace {
         &self.outputs[0].deck.library
     }
-    fn output(&self, id: Option<&str>) -> Result<&Output, Code> {
-        self.outputs
-            .iter()
+    fn snapshot(&self) -> Vec<Arc<Output>> {
+        match &self.managed {
+            Some(manager) => manager.snapshot(),
+            None => self.outputs.clone(),
+        }
+    }
+    fn output(&self, id: Option<&str>) -> Result<Arc<Output>, Code> {
+        self.snapshot()
+            .into_iter()
             .find(|o| o.id.as_deref() == id)
             .ok_or(Code::NOT_FOUND)
     }
     fn status(&self, role: auth::Role) -> Value {
-        if let [only] = self.outputs.as_slice()
+        let outputs = self.snapshot();
+        if let [only] = outputs.as_slice()
             && only.id.is_none()
         {
             return only.status(role);
         }
-        let targets: Vec<_> = self.outputs.iter().map(|o| o.status(role)).collect();
+        let targets: Vec<_> = outputs.iter().map(|o| o.status(role)).collect();
         json!({"ok":true,"role":role,"targets":targets})
     }
     fn follow(&self) -> Result<()> {
@@ -148,7 +164,7 @@ impl Service {
             self.shutdown.store(true, Ordering::Release);
         }
         // A slow synchronous stop must not delay revocation on another output.
-        for output in &self.outputs {
+        for output in self.snapshot() {
             match output.player.try_lock() {
                 Ok(mut player) => player.monitor(&self.state, closing),
                 Err(std::sync::TryLockError::WouldBlock) => continue,
@@ -161,7 +177,7 @@ impl Service {
     fn close(&self) -> Result<()> {
         self.monitor(true);
         let mut result = Ok(());
-        for output in &self.outputs {
+        for output in self.snapshot() {
             // Join every owner, including after a failed release on a sibling.
             result = result.and(output.player.lock().unwrap().close());
         }
@@ -170,6 +186,7 @@ impl Service {
     fn authorize(&self, action: &str, auth: &str) -> Result<(String, auth::Role), Code> {
         let (id, role) = auth::authorize(&self.state, auth).map_err(|_| Code::UNAUTHORIZED)?;
         match action {
+            "devices" if !role.controls() || self.managed.is_none() => Err(Code::FORBIDDEN),
             "push" if !role.writes() => Err(Code::FORBIDDEN),
             "play" | "stop" if !role.controls() => Err(Code::FORBIDDEN),
             _ => Ok((id, role)),
@@ -194,6 +211,12 @@ impl Service {
         let (grant, role) = self.authorize(action, auth)?;
         let library = self.library();
         let reply = match action {
+            "devices" => self
+                .managed
+                .as_ref()
+                .ok_or(Code::FORBIDDEN)?
+                .command(self, parse(body)?, &grant)
+                .map_err(conflict)?,
             "status" if target.is_none() => self.status(role),
             "status" => self.output(target)?.status(role),
             "geometry" => return Ok(self.output(target)?.geometry.clone()),
@@ -328,6 +351,14 @@ async fn request(
 }
 
 pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
+    run_with_options(settings, shutdown, ServerOptions::default())
+}
+
+pub fn run_with_options(
+    settings: Settings,
+    shutdown: Arc<AtomicBool>,
+    options: ServerOptions,
+) -> Result<Value> {
     if let Some(peer) = settings.metrics_peer {
         super::private(std::net::SocketAddrV4::new(peer, 1))?;
     }
@@ -335,7 +366,40 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
     let key = bounded(&settings.state.join("key.der"))?;
     let cert = B64.decode(e.certificate)?;
     let socket = TcpListener::bind(e.listen)?;
-    let service = Arc::new(Service::open(settings, shutdown.clone())?);
+    let scope = &options.discovery;
+    anyhow::ensure!(
+        options.manage_devices
+            || (scope.interface.is_none() && scope.address.is_none() && scope.fixture.is_none()),
+        "discovery options require --manage-devices"
+    );
+    anyhow::ensure!(
+        scope.fixture.is_none() || e.listen.ip().is_loopback(),
+        "discovery fixture requires a loopback server"
+    );
+    anyhow::ensure!(
+        !options.manage_devices
+            || (settings.map.is_none()
+                && settings.rig.is_none()
+                && settings.device.is_none()
+                && settings.allow.is_empty()
+                && settings.allow_show.is_empty()
+                && !settings.follow_playlist),
+        "choose managed devices or a static rig, not both"
+    );
+    let mut service = Service::open(settings, shutdown.clone())?;
+    if options.manage_devices {
+        service.managed = Some(managed::Managed::new(options.discovery));
+    }
+    let service = Arc::new(service);
+    let _advertisement = options
+        .advertise
+        .as_deref()
+        .map(|name| crate::bonjour::advertise(name, e.listen))
+        .transpose()?;
+    if let Some(manager) = &service.managed {
+        crate::devices::configure_fps(&service.state, service.fps)?;
+        manager.reload(&service)?;
+    }
     service.write_metrics()?;
     let app = Router::new()
         .route("/healthz", get(|| async { Code::NO_CONTENT }))
@@ -360,6 +424,9 @@ pub fn run(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Value> {
                 .http1()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10));
+            if service.managed.is_some() {
+                tokio::spawn(managed::watch(service.clone()));
+            }
             let exporter = service.clone();
             let export = tokio::spawn(async move {
                 if exporter.metrics_dir.is_none() {

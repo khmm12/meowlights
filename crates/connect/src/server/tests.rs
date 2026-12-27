@@ -176,3 +176,19 @@ fn clocks_only_shared_within_compatible_groups() -> Result<()> {
     assert_eq!(text.matches("meowlights_library_revisions 0").count(), 1);
     Ok(())
 }
+#[test]
+fn managed_server_has_no_default_device_and_refuses_remote_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut svc = Service::open(settings(tmp.path()), Arc::default())?;
+    svc.managed = Some(managed::Managed::new(Default::default()));
+    assert!(svc.output(None).is_err());
+    assert_eq!(svc.status(auth::Role::Reader)["targets"], json!([]));
+    for req in [
+        json!({"action":"assign","id":"fir","revision":"x","follow_playlist":false,"path":"not-allowed"}),
+        json!({"action":"add","selector":"test","id":"fir","address":"127.0.0.1"}),
+        json!({"action":"discover","address":"127.0.0.1"}),
+    ] {
+        assert!(super::parse::<crate::devices::Command>(&serde_json::to_vec(&req)?).is_err());
+    }
+    svc.close()
+}

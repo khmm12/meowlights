@@ -1,5 +1,6 @@
 use super::{
     auth::{Credential, Role},
+    devices::Command,
     private, valid, valid_target,
 };
 use anyhow::{Context, Result, ensure};
@@ -80,10 +81,16 @@ impl Client {
             "{}",
             match status.as_u16() {
                 401 => "invalid, used, expired or revoked credential",
+                403 if action == "devices" =>
+                    "device management requires an operator profile and server --manage-devices",
                 403 => "role does not permit this operation",
+                404 if action == "devices" =>
+                    "device management unavailable; check server version and --manage-devices",
                 404 if action.starts_with("targets/") => "unknown target; check status",
                 404 if matches!(action, "play" | "stop") =>
                     "no unnamed player; use --target with an ID from status",
+                409 if action == "devices" =>
+                    "device change rejected; check registered IDs, discovery results, published revision and player status",
                 409 => "player busy, stale session or revision not approved; check status",
                 413 => "request too large",
                 503 => "server busy; check status before retrying",
@@ -119,7 +126,9 @@ impl Client {
             return Ok((role, vec![self.geometry(None, &status)?]));
         };
         let items = items.as_array().context("invalid rig status")?;
-        ensure!((1..=32).contains(&items.len()), "invalid rig status");
+        // A managed server may be waiting for its first registration. Don't
+        // assume an unnamed output or request a geometry that doesn't exist.
+        ensure!(items.len() <= 32, "invalid rig status");
         let mut ids = HashSet::new();
         let mut targets = Vec::with_capacity(items.len());
         for item in items {
@@ -145,6 +154,22 @@ impl Client {
     }
     pub fn list(&self) -> Result<Value> {
         self.request("list", json!({}))
+    }
+    /// Ask the paired server to use its own discovery scope and private state.
+    pub fn devices(&self, command: Command) -> Result<Value> {
+        match &command {
+            Command::Add { id, .. } | Command::Refresh { id } | Command::Assign { id, .. } => {
+                ensure!(valid_target(id), "invalid device ID");
+            }
+            Command::Discover {} | Command::List {} => {}
+        }
+        if let Command::Assign { revision, .. } = &command {
+            ensure!(
+                valid(revision),
+                "expected a published project revision, not a path"
+            );
+        }
+        self.request("devices", serde_json::to_value(command)?)
     }
     pub fn pull(&self, revision: &str) -> Result<Project> {
         ensure!(valid(revision), "invalid revision");

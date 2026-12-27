@@ -1,5 +1,6 @@
 //! Opt-in Twinkly Gen II RGBW streaming and append-only storage.
 mod control;
+pub mod discovery;
 mod lease;
 pub mod library;
 use anyhow::{Result, ensure};
@@ -7,7 +8,7 @@ use control::Control;
 /// Controller returned HTTP 401. Authentication is renewed on the next mode poll.
 pub use control::Expired as SessionExpired;
 use meowlights_core::Layout;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, UdpSocket},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     ip: Ipv4Addr,
@@ -24,7 +25,9 @@ struct Target {
     fw: String,
     playlist: String,
     count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     http_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     udp_port: Option<u16>,
 }
 impl Target {
@@ -86,6 +89,17 @@ impl Controller {
             pin,
             token: AtomicU64::new(0),
         })
+    }
+    /// Hand off the same UID's exclusive lease without a gap between followers.
+    pub fn rebind(mut self, config: &[u8], map: &Layout) -> Result<Self> {
+        let pin = Target::parse(config, map.leds())?;
+        ensure!(
+            pin.uid == self.pin.uid,
+            "cannot transfer ownership to another controller"
+        );
+        self.pin = pin;
+        self.token = AtomicU64::new(0);
+        Ok(self)
     }
     pub fn connect(&mut self) -> Connection<'_> {
         Connection(Control::new(&self.pin, &self.token))

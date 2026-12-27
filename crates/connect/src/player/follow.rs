@@ -99,7 +99,7 @@ impl State {
 
 pub(super) struct Follower {
     state: Arc<Mutex<State>>,
-    worker: JoinHandle<Result<()>>,
+    worker: JoinHandle<Result<Option<Controller>>>,
 }
 impl Player {
     pub(crate) fn follow(
@@ -122,7 +122,10 @@ impl Player {
             let totals = self.totals.clone();
             thread::Builder::new()
                 .name("meowlights-follow".into())
-                .spawn(move || watch(&mut controller, &deck, &revision, &totals, &state))
+                .spawn(move || {
+                    watch(&mut controller, &deck, &revision, &totals, &state)?;
+                    Ok(Some(controller))
+                })
                 .context("start playlist follower")?
         };
         self.following = Some(Follower { state, worker });
@@ -140,6 +143,16 @@ impl Follower {
     pub(super) fn stop(&self, id: &str) -> Result<Value> {
         self.state.lock().unwrap().stop(id)
     }
+    // Linearize retirement with the worker publishing an automatic session.
+    pub(super) fn retire_if_idle(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.active.is_some() || state.release_error.is_some() {
+            return false;
+        }
+        state.closed = true;
+        self.worker.thread().unpark();
+        true
+    }
     pub(super) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
@@ -148,7 +161,7 @@ impl Follower {
         }
         self.worker.thread().unpark();
     }
-    pub(super) fn close(self) -> Result<()> {
+    pub(super) fn close(self) -> Result<Option<Controller>> {
         self.shutdown();
         self.worker
             .join()
@@ -288,7 +301,7 @@ mod tests {
             while !playback.stop.load(Relaxed) {
                 thread::park_timeout(Duration::from_secs(1));
             }
-            Ok(())
+            Ok(None)
         });
         let mut player = Player {
             following: Some(Follower {

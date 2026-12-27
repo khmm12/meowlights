@@ -117,6 +117,7 @@ pub(crate) struct Player {
     active: Option<Session>,
     following: Option<follow::Follower>,
     failed: bool,
+    release_uncertain: bool,
     closed: bool,
     pub totals: Arc<Counters>,
 }
@@ -125,12 +126,17 @@ impl Player {
         if let Some(s) = self.active.take() {
             s.playback.stop.store(true, Relaxed);
             self.failed = match s.worker.join() {
-                Ok(Ok(())) => false,
+                Ok(Ok(())) => {
+                    self.release_uncertain = false;
+                    false
+                }
                 Ok(Err(e)) => {
+                    self.release_uncertain |= e.is::<meowlights_twinkly::ReleaseFailed>();
                     eprintln!("playback failed: {e:#}");
                     true
                 }
                 Err(_) => {
+                    self.release_uncertain = true;
                     eprintln!("playback worker panicked");
                     true
                 }
@@ -152,6 +158,30 @@ impl Player {
         {
             s.playback.stop.store(true, Relaxed);
         }
+    }
+    // Called under the same mutex as start. Old snapshots cannot start again.
+    pub(crate) fn retire_if_idle(&mut self, owner: &mut Option<Controller>) -> Result<bool> {
+        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
+            self.finish();
+        }
+        if self.active.is_some()
+            || self.release_uncertain
+            || self.following.as_ref().is_some_and(|f| !f.retire_if_idle())
+        {
+            return Ok(false);
+        }
+        self.closed = true;
+        if let Some(follower) = self.following.take() {
+            match follower.close() {
+                Ok(held) => *owner = held,
+                Err(e) => {
+                    self.failed = true;
+                    self.release_uncertain = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(true)
     }
     pub fn close(&mut self) -> Result<()> {
         self.closed = true;
@@ -240,6 +270,31 @@ impl Drop for Player {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_preflight_allows_reconfiguration_but_failed_release_does_not() {
+        for uncertain in [false, true] {
+            let mut player = Player {
+                active: Some(Session {
+                    grant: String::new(),
+                    playback: Arc::default(),
+                    worker: thread::spawn(move || {
+                        let e = anyhow::anyhow!("controller unreachable");
+                        Err(if uncertain {
+                            e.context(meowlights_twinkly::ReleaseFailed)
+                        } else {
+                            e
+                        })
+                    }),
+                }),
+                following: None,
+                totals: Arc::default(),
+                ..Default::default()
+            };
+            player.finish();
+            assert_eq!(player.status()["state"], "failed");
+            assert_eq!(player.retire_if_idle(&mut None).unwrap(), !uncertain);
+        }
+    }
     #[test]
     fn shutdown_reports_failed_release_even_after_reaping() {
         let mut player = Player {

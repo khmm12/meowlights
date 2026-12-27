@@ -27,11 +27,51 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 - `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
-- `operator` also gets `play_project` and `stop_player`. The server pre-renders trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup (repeatable, up to 32 cycles / 128 MiB). Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
+- `operator` also gets `play_project` and `stop_player`. In static mode the server pre-renders trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup (repeatable, up to 32 cycles / 128 MiB). Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
 
 **Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. In single-player mode `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the [transport limitations](playback.md). Ctrl+C attempts restoration; check the controller on failure.
 
 **Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
+
+## Find lights and assign a playlist (0.9)
+
+**On the same LAN, no agent.** `device discover` asks compatible Twinkly RGBW controllers to identify themselves. It does not log in or change the lights. Pick one UID (or a unique exact name) from the result and substitute it for `DEVICE_UID`. For a **new** private state directory:
+
+```sh
+./meowlights device discover
+./meowlights server init --state ./lights-state
+./meowlights device add DEVICE_UID --id fir --state ./lights-state
+./meowlights device assign fir --show examples/relay-fir.json --state ./lights-state
+./meowlights device list --state ./lights-state
+./meowlights server run --state ./lights-state --manage-devices
+```
+
+`add` logs in to capture the saved layout, firmware and fallback playlist. Do not enroll a controller already in use by another player. `fir` is your own local ID. `assign` approves one loop, **not** a command to play it. Local `--show` reads trusted files on the server host; keep them accessible there. Reassign after editing the playlist or its assets. Nothing is uploaded to the controller’s movie library.
+
+**From another computer.** Start a **separate fresh** managed setup or skip `add` if `fir` already exists. Pair as `operator` using the steps above. With `--profile`, discovery runs on the **server’s LAN**. Use the revision returned by `push` in place of `REV`:
+
+```sh
+./meowlights device discover --profile home.meow-profile
+./meowlights device add DEVICE_UID --id fir --profile home.meow-profile
+./meowlights remote --profile home.meow-profile push examples/winter.meow.json
+./meowlights device assign fir REV --profile home.meow-profile
+./meowlights device list --profile home.meow-profile
+./meowlights remote --profile home.meow-profile --target fir status
+```
+
+Use the [named playback commands](#multiple-devices-one-library) below. Add `--follow-playlist` to **assign** only to opt into automatic playback on the next OFF → stable playlist transition. Reassign without it to return to manual operation. If DHCP changes the address, run `device refresh fir --profile home.meow-profile`; the UID must still match. If broadcasts cannot reach the lights, choose a local adapter with `--interface` or a known private IP with `--address` on the local command. For remote discovery only the server owner can set `--discovery-interface` or `--discovery-address` at startup.
+
+**Server discovery is separate.** On a private LAN listener, add `--advertise Studio` to `server run`. On the client, `./meowlights server discover` lists mDNS announcements on the local link. An announcement is not an identity: still pair using a trusted invitation. No public registration, automatic pairing or background search for lights.
+
+**Trust and state.** `--manage-devices` replaces static flags such as `--rig` and `--allow`. Only enable it if you trust **every operator** to enroll devices and approve published revisions. Connected operators use `discover_devices`, `add_device`, `list_devices`, `refresh_device` and `assign_playlist` over MCP. Reconnect to load newly added geometry. Remote clients cannot provide a filesystem path or direct discovery at an arbitrary IP.
+
+The private `devices.json` in server state stores pins, layouts, assignments and the last managed server's `--fps` (initially 30). Local assignments use that rate to check the shared 128 MiB playback limit. The CLI and server replace the file atomically. The server checks for changes every second. A running session keeps its old show until it ends. A busy controller stays `pending` without blocking unrelated devices; check `device list --profile PROFILE` and `status` for the new approval and instance. Bad edits do not replace a working show. For synchronized tracks use the static `--rig` mode instead.
+
+### Where state lives
+
+Without `--state`, `server run` uses the user’s server directory and initializes a missing one on `127.0.0.1:7491`. On Linux the defaults are `$XDG_STATE_HOME/meowlights/server` (normally `~/.local/state/meowlights/server`) and `$XDG_DATA_HOME/meowlights/workspace` for MCP (normally `~/.local/share/meowlights/workspace`). On macOS and Windows the same suffixes live under Application Support and Local AppData respectively. Explicit `--state` and `--workspace` still win.
+
+Controller locks stay in one location per user, independent of XDG overrides (`~/.local/state/meowlights/controllers` on Linux). Stop and disable older players before upgrading and regenerate pending upload plans. Existing `~/.meowlights` locks are honored, but the new player never creates that directory. Do not remove lock directories while a player is running.
 
 ## Local shows and automatic playback
 

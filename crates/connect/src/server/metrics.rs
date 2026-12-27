@@ -19,8 +19,8 @@ struct Sample<'a> {
 impl Service {
     pub(super) fn metrics(&self) -> Result<String> {
         let count = self.library().revisions()?.len();
-        let samples: Vec<_> = self
-            .outputs
+        let outputs = self.snapshot();
+        let samples: Vec<_> = outputs
             .iter()
             .map(|output| {
                 let mut player = output.player.lock().unwrap();

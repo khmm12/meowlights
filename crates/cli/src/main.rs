@@ -1,7 +1,9 @@
 mod author;
 mod connected;
+mod device;
 mod export;
 mod library;
+mod paths;
 mod show;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -56,6 +58,8 @@ enum Action {
         #[command(subcommand)]
         command: connected::Server,
     },
+    /// Discover and register Twinkly controllers locally or through a paired server
+    Device(device::Device),
     /// Exchange a private invitation file for a local profile
     Pair {
         invite: PathBuf,
@@ -74,8 +78,9 @@ enum Action {
     },
     /// Agent Kit over stdio. Offline unless --profile is supplied.
     Mcp {
-        #[arg(long, default_value = ".meowlights")]
-        workspace: PathBuf,
+        /// Local project store (defaults to the platform's user data directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Pair first. Use the paired server geometry instead of a local map.
         #[arg(long, conflicts_with = "map")]
         profile: Option<PathBuf>,
@@ -190,14 +195,16 @@ fn main() {
         profile,
     } = cli.command
     {
-        let result = if let Some(path) = profile {
-            meowlights_connect::Client::open(&path)
-                .and_then(|c| meowlights_mcp::connected(&workspace, c))
-        } else {
-            Target::open(map.as_deref())
-                .and_then(|target| Workspace::open(&workspace, target))
-                .and_then(meowlights_mcp::serve)
-        };
+        let result = workspace
+            .map_or_else(paths::workspace, Ok)
+            .and_then(|workspace| {
+                if let Some(path) = profile {
+                    meowlights_mcp::connected(&workspace, meowlights_connect::Client::open(&path)?)
+                } else {
+                    let target = Target::open(map.as_deref())?;
+                    meowlights_mcp::serve(Workspace::open(&workspace, target)?)
+                }
+            });
         if let Err(e) = result {
             eprintln!("meowlights: {e:#}");
             std::process::exit(1)
@@ -221,6 +228,7 @@ fn main() {
 fn run(cmd: Action) -> Result<Value> {
     match cmd {
         Action::Server { command } => command.run(),
+        Action::Device(device) => device.run(),
         Action::Pair { invite, profile } => meowlights_connect::pair(&invite, &profile),
         Action::Remote {
             profile,
@@ -331,6 +339,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_paths_are_not_required_at_parse_time() {
+        for args in [
+            &["mcp"][..],
+            &["server", "init"],
+            &["server", "invite", "-o", "invite"],
+            &["server", "revoke", "id"],
+            &["server", "health"],
+            &["server", "run"],
+            &["server", "discover"],
+            &["device", "discover"],
+            &["device", "--local", "add", "Tree", "--id", "fir"],
+            &[
+                "device",
+                "assign",
+                "fir",
+                "--show",
+                "show.json",
+                "--follow-playlist",
+            ],
+            &["device", "--server", "profile", "assign", "fir", "revision"],
+            &["device", "refresh", "fir", "--profile", "profile"],
+        ] {
+            Cli::try_parse_from(["meowlights"].into_iter().chain(args.iter().copied())).unwrap();
+        }
+    }
+
+    #[test]
+    fn device_flags_require_an_unambiguous_destination() {
+        for args in [
+            &["server", "run", "--discovery-address", "192.168.1.1"][..],
+            &["server", "run", "--discovery-fixture", "2000,3000,4000"],
+            &["device", "discover", "--discovery-fixture", "2000,80,4000"],
+            &["device", "assign", "fir"],
+            &["device", "assign", "fir", "revision", "--show", "file"],
+            &["device", "--profile", "p", "list", "--local"],
+            &["device", "--state", "s", "discover", "--server", "p"],
+            &["device", "--server", "p", "assign", "fir", "--show", "file"],
+            &[
+                "device",
+                "--profile",
+                "p",
+                "discover",
+                "--discovery-fixture",
+                "2000,3000,4000",
+            ],
+            &[
+                "device",
+                "add",
+                "Tree",
+                "--id",
+                "fir",
+                "--profile",
+                "p",
+                "--address",
+                "192.168.1.1",
+            ],
+            &["device", "assign", "fir", "--show", "file", "--server", "p"],
+        ] {
+            if let Ok(cli) =
+                Cli::try_parse_from(["meowlights"].into_iter().chain(args.iter().copied()))
+            {
+                assert!(
+                    matches!(cli.command, Action::Device(device) if device.validate().is_err()),
+                    "accepted {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rig_flags_exclude_legacy_output_options() {
         let rig = [
             "meowlights",
@@ -356,6 +434,7 @@ mod tests {
             &["--allow", "project.json"],
             &["--allow-show", "show.json"],
             &["--follow-playlist"],
+            &["--manage-devices"],
         ] {
             let Err(err) = Cli::try_parse_from(rig.into_iter().chain(conflict.iter().copied()))
             else {

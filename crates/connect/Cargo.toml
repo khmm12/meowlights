@@ -23,3 +23,4 @@ hyper-util = {version="0.1",features=["tokio"]}
 getrandom = "0.4"
 base64 = "0.22"
 tempfile = "3"
+mdns-sd = { version = "0.23.1", default-features = false }

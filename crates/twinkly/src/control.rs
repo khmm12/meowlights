@@ -5,14 +5,14 @@ use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_core::Layout;
 use serde_json::{Value, json};
 use std::{
+    net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
 pub(crate) struct Control<'a> {
     pub(super) target: &'a Target,
-    base: String,
-    http: ureq::Agent,
+    http: Http,
     header: String,
     refresh_on_expiry: bool,
     pub(super) token: &'a AtomicU64,
@@ -25,32 +25,28 @@ impl std::fmt::Display for Expired {
     }
 }
 impl std::error::Error for Expired {}
-impl<'a> Control<'a> {
-    pub fn new(target: &'a Target, token: &'a AtomicU64) -> Self {
-        let http = ureq::Agent::config_builder()
+pub(super) struct Http {
+    base: String,
+    agent: ureq::Agent,
+}
+impl Http {
+    pub(super) fn new(ip: Ipv4Addr, port: u16, timeout: Duration) -> Self {
+        let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_millis(1800)))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .build()
             .into();
         Self {
-            http,
-            base: format!(
-                "http://{}:{}/xled/v1/",
-                target.ip,
-                target.http_port.unwrap_or(80)
-            ),
-            target,
-            header: String::new(),
-            refresh_on_expiry: true,
-            token,
+            agent,
+            base: format!("http://{ip}:{port}/xled/v1/"),
         }
     }
-    fn request(&self, path: &str, body: Option<&[u8]>, token: &str) -> Result<Value> {
+    pub(super) fn request(&self, path: &str, body: Option<&[u8]>, token: &str) -> Result<Value> {
         let url = format!("{}{path}", self.base);
         let result = if let Some(bytes) = body {
-            let mut req = self.http.post(&url).header(
+            let mut req = self.agent.post(&url).header(
                 "Content-Type",
                 if matches!(path, "led/rt/frame" | "movies/full") {
                     "application/octet-stream"
@@ -69,7 +65,7 @@ impl<'a> Control<'a> {
             }
             req.send(bytes)
         } else {
-            let mut req = self.http.get(&url);
+            let mut req = self.agent.get(&url);
             if !token.is_empty() {
                 req = req.header("X-Auth-Token", token);
             }
@@ -80,7 +76,13 @@ impl<'a> Control<'a> {
             return Err(Expired.into());
         }
         ensure!(r.status() == 200, "{path}: HTTP {}", r.status());
-        let bytes = r.body_mut().with_config().limit(4 << 20).read_to_vec()?;
+        let limit = if path == "gestalt" { 64 << 10 } else { 4 << 20 };
+        let bytes = r
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|_| anyhow::anyhow!("{path}: could not read control response"))?;
         let v: Value = serde_json::from_slice(&bytes).context("invalid controller JSON")?;
         ensure!(
             v.is_object() && ((body.is_none() && v.get("code").is_none()) || v["code"] == 1000),
@@ -88,11 +90,28 @@ impl<'a> Control<'a> {
         );
         Ok(v)
     }
+}
+impl<'a> Control<'a> {
+    pub fn new(target: &'a Target, token: &'a AtomicU64) -> Self {
+        Self {
+            http: Http::new(
+                target.ip,
+                target.http_port.unwrap_or(80),
+                Duration::from_millis(1800),
+            ),
+            target,
+            header: String::new(),
+            refresh_on_expiry: true,
+            token,
+        }
+    }
     pub fn login(&mut self) -> Result<()> {
         let mut rnd = [0; 32];
         getrandom::fill(&mut rnd).map_err(|_| anyhow::anyhow!("no OS randomness"))?;
         let challenge = json!({"challenge":B64.encode(rnd)});
-        let v = self.request("login", Some(challenge.to_string().as_bytes()), "")?;
+        let v = self
+            .http
+            .request("login", Some(challenge.to_string().as_bytes()), "")?;
         let header = v["authentication_token"]
             .as_str()
             .context("missing token")?;
@@ -106,17 +125,22 @@ impl<'a> Control<'a> {
             .filter(|s| !s.is_empty())
             .context("missing response")?;
         let confirm = json!({"challenge-response":reply});
-        self.request("verify", Some(confirm.to_string().as_bytes()), header)?;
+        self.http
+            .request("verify", Some(confirm.to_string().as_bytes()), header)?;
         self.header = header.to_owned();
         self.token
             .store(u64::from_ne_bytes(token), Ordering::Release);
         Ok(())
     }
     pub fn write(&self, path: &str, data: &[u8]) -> Result<Value> {
-        self.request(path, Some(data), &self.header)
+        self.http.request(path, Some(data), &self.header)
+    }
+    /// Enrollment reads use the current session only: expiry never triggers a login.
+    pub(super) fn get_once(&self, path: &str) -> Result<Value> {
+        self.http.request(path, None, &self.header)
     }
     pub fn get(&mut self, path: &str) -> Result<Value> {
-        match self.request(path, None, &self.header) {
+        match self.get_once(path) {
             Err(e) if e.is::<Expired>() => {
                 self.header.clear();
                 if !self.refresh_on_expiry {
@@ -124,7 +148,7 @@ impl<'a> Control<'a> {
                 }
                 self.identity()?;
                 self.login()?;
-                self.request(path, None, &self.header)
+                self.get_once(path)
             }
             r => r,
         }
@@ -133,7 +157,7 @@ impl<'a> Control<'a> {
         self.gestalt().map(|_| ())
     }
     pub fn gestalt(&self) -> Result<Value> {
-        let g = self.request("gestalt", None, "")?;
+        let g = self.http.request("gestalt", None, "")?;
         let pin = self.target;
         ensure!(
             g["uuid"] == pin.uid
@@ -167,15 +191,11 @@ impl<'a> Control<'a> {
         Ok(())
     }
     pub fn set(&self, mode: &str) -> Result<()> {
-        self.request(
-            "led/mode",
-            Some(json!({"mode":mode}).to_string().as_bytes()),
-            &self.header,
-        )?;
+        self.write("led/mode", json!({"mode":mode}).to_string().as_bytes())?;
         Ok(())
     }
     pub fn first(&self, frame: &[u8]) -> Result<()> {
-        self.request("led/rt/frame", Some(frame), &self.header)?;
+        self.write("led/rt/frame", frame)?;
         Ok(())
     }
     fn playlist(&mut self) -> Result<Value> {

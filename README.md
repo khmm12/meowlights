@@ -31,6 +31,7 @@ Windows: use `.\meowlights.exe`. Prefer source? [Build the CLI](docs/development
 
 ## Make it yours
 
+- **Find your lights** — `./meowlights device discover` lists compatible Twinkly controllers without a login. [Assign a playlist without an agent](docs/server.md#find-lights-and-assign-a-playlist-09) or let a paired operator do it from another computer.
 - **Ask an agent** — [connect over MCP](docs/agents.md) or give it the [authoring skill](skills/meowlights/SKILL.md) and a copy of [Winter](examples/winter.meow.json). Try: *“Keep the snow, replace the red scene with a meteor shower and show me the loop before publishing.”*
 - **Write an effect** — [start with Lua or compile Rust to WASM](docs/effects.md).
 - **Play it** — [map your lights, mix a playlist, stream or save movies](docs/playback.md). Device access is opt-in. Twinkly support is experimental and independent of the manufacturer.

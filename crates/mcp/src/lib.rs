@@ -1,4 +1,6 @@
 //! Local stdio adapter. Paired mode delegates only explicitly remote operations.
+mod devices;
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_connect::{Client, Role};
@@ -119,8 +121,8 @@ struct TargetChoice {
 #[derive(Clone)]
 struct Studio {
     remote: Option<Arc<Client>>,
-    // At least one workspace, all with the same root. Only map-independent
-    // jobs can use the first workspace without going through target selection.
+    // Empty until the first registration and reconnect: never manufacture a
+    // default target for a managed server without a map.
     workspaces: Arc<[Workspace]>,
     slot: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
@@ -135,27 +137,31 @@ fn image((info, jpeg): (Value, Vec<u8>)) -> CallToolResult {
 fn error(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
 }
+const NO_TARGETS: &str = "no targets in this session; reconnect after adding a device";
+
 impl Studio {
     fn select(&self, target: Option<&str>) -> Result<usize> {
+        let first = self.workspaces.first().context(NO_TARGETS)?;
         match target {
             Some(id) => self
                 .workspaces
                 .iter()
                 .position(|w| w.target.info["id"].as_str() == Some(id))
                 .context("unknown target; call list_targets"),
-            None if self.workspaces[0].target.info.get("id").is_none() => Ok(0),
+            None if first.target.info.get("id").is_none() => Ok(0),
             None => bail!("target required on a rig; call list_targets"),
         }
     }
 
     async fn online(
         &self,
-        f: impl FnOnce(&Client, &Workspace) -> Result<Value> + Send + 'static,
+        f: impl FnOnce(&Client, Option<&Workspace>) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
         let Some(client) = self.remote.clone() else {
             return error("offline session".into());
         };
-        self.job(move |w| Ok(CallToolResult::structured(f(&client, w)?)))
+        let workspaces = self.workspaces.clone();
+        self.worker(move || Ok(CallToolResult::structured(f(&client, workspaces.first())?)))
             .await
     }
 
@@ -188,19 +194,27 @@ impl Studio {
         self.job_at(0, f).await
     }
 
-    // Never block the protocol loop. Keep the permit until the worker actually exits.
     async fn job_at(
         &self,
         index: usize,
         f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
     ) -> CallToolResult {
+        let workspaces = self.workspaces.clone();
+        self.worker(move || f(workspaces.get(index).context(NO_TARGETS)?))
+            .await
+    }
+
+    // Never block the protocol loop. Keep the permit until the worker actually exits.
+    async fn worker(
+        &self,
+        f: impl FnOnce() -> Result<CallToolResult> + Send + 'static,
+    ) -> CallToolResult {
         let Ok(permit) = self.slot.clone().try_acquire_owned() else {
             return error("studio busy; retry serially".into());
         };
-        let workspaces = self.workspaces.clone();
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            f(&workspaces[index])
+            f()
         })
         .await
         {
@@ -213,7 +227,7 @@ impl Studio {
 #[tool_router]
 impl Studio {
     #[tool(
-        description = "List the session's pinned geometries and any named output IDs. No discovery or direct device access."
+        description = "List this session's pinned geometries and output IDs. No discovery. Reconnect after adding devices or changing maps."
     )]
     fn list_targets(&self) -> CallToolResult {
         let targets: Vec<_> = self.workspaces.iter().map(|w| &w.target.info).collect();
@@ -328,14 +342,15 @@ impl Studio {
         description = "Copy a remote revision into the local workspace without executing it. Review code before rendering."
     )]
     async fn pull_project(&self, Parameters(p): Parameters<Revision>) -> CallToolResult {
-        self.online(move |c, w| w.store(&c.pull(&p.revision)?))
+        self.online(move |c, w| w.context(NO_TARGETS)?.store(&c.pull(&p.revision)?))
             .await
     }
     #[tool(
         description = "Send a local revision to the shared private library. Does not approve or play anything."
     )]
     async fn push_project(&self, Parameters(p): Parameters<Revision>) -> CallToolResult {
-        self.online(move |c, w| c.push(&w.load(&p.revision)?)).await
+        self.online(move |c, w| c.push(&w.context(NO_TARGETS)?.load(&p.revision)?))
+            .await
     }
     #[tool(
         description = "Start an approved revision on an idle player only on explicit request. May control real lights! Pass current instance from player_status, then verify state and frames."
@@ -357,7 +372,7 @@ impl ServerHandler for Studio {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("meowlights",env!("CARGO_PKG_VERSION")))
-            .with_instructions(if self.remote.is_some(){"Local authoring with a paired library. For a rig, use the exact ID from list_targets for map-dependent tools and playback controls; player_status without a target lists all outputs. Pulling is not approval. Keep local drafts private unless asked. Never start or stop playback without an explicit request; verify live flag, approved revision, instance and session via player_status."}else{"Offline only. Inspect layout, save effects serially chaining revision digests, review previews, then save and preview the playlist. No publishing or device access."})
+            .with_instructions(if self.remote.is_some(){"Local authoring with a paired library. For a rig, use the exact ID from list_targets for map-dependent tools and playback controls; player_status without a target lists all outputs. Pulling is not approval. Keep local drafts private unless asked. Never discover, register, assign, refresh or control lights without an explicit request. Reconnect after adding a device. Before playback, verify live flag, approved revision, instance and session via player_status."}else{"Offline only. Inspect layout, save effects serially chaining revision digests, review previews, then save and preview the playlist. No publishing or device access."})
     }
 }
 pub fn serve(workspace: Workspace) -> Result<()> {
@@ -371,11 +386,7 @@ pub fn connected(path: &std::path::Path, c: Client) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     launch(workspaces, Some(Arc::new(c)), Some(role))
 }
-fn launch(
-    workspaces: Vec<Workspace>,
-    remote: Option<Arc<Client>>,
-    role: Option<Role>,
-) -> Result<()> {
+fn routes(role: Option<Role>) -> ToolRouter<Studio> {
     let mut tool_router = Studio::tool_router();
     if role.is_none() {
         for name in ["player_status", "list_projects", "pull_project"] {
@@ -385,16 +396,25 @@ fn launch(
     if !role.is_some_and(Role::writes) {
         tool_router.remove_route("push_project");
     }
-    if !role.is_some_and(Role::controls) {
+    if role.is_some_and(Role::controls) {
+        tool_router.merge(Studio::device_router());
+    } else {
         for name in ["play_project", "stop_player"] {
             tool_router.remove_route(name);
         }
     }
+    tool_router
+}
+fn launch(
+    workspaces: Vec<Workspace>,
+    remote: Option<Arc<Client>>,
+    role: Option<Role>,
+) -> Result<()> {
     let studio = Studio {
         remote,
         workspaces: workspaces.into(),
         slot: Arc::new(Semaphore::new(1)),
-        tool_router,
+        tool_router: routes(role),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -412,6 +432,48 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_managed_library_is_not_a_simulated_player() {
+        let studio = Studio {
+            remote: None,
+            workspaces: Arc::new([]),
+            slot: Arc::new(Semaphore::new(1)),
+            tool_router: routes(Some(Role::Operator)),
+        };
+        assert_eq!(
+            studio.list_targets().structured_content,
+            Some(json!({"targets":[]}))
+        );
+        assert!(studio.select(None).is_err());
+        assert!(studio.select(Some("fir")).is_err());
+    }
+
+    #[test]
+    fn only_operators_get_device_management() {
+        for role in [
+            None,
+            Some(Role::Reader),
+            Some(Role::Author),
+            Some(Role::Operator),
+        ] {
+            let router = routes(role);
+            assert!(router.has_route("list_targets"));
+            for name in [
+                "discover_devices",
+                "list_devices",
+                "add_device",
+                "assign_playlist",
+                "refresh_device",
+            ] {
+                assert_eq!(
+                    router.has_route(name),
+                    role == Some(Role::Operator),
+                    "{name}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn targeted_arguments_remain_flat_and_optional_for_legacy_calls() {

@@ -2,6 +2,7 @@
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import socket
@@ -9,10 +10,13 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 exe = Path(sys.argv[1]).resolve()
+uid = f"TEST-{uuid4()}"
 layout = {
     "source": "2d",
     "synthesized": False,
@@ -57,7 +61,7 @@ class Controller(BaseHTTPRequestHandler):
         path = self.path.removeprefix("/xled/v1/")
         if path == "gestalt":
             return self.reply(
-                uuid="TEST",
+                uuid=uid,
                 product_code="TWW400SPP",
                 number_of_led=400,
                 led_profile="RGBW",
@@ -127,14 +131,14 @@ class Controller(BaseHTTPRequestHandler):
         self.reply(405)
 
 
-def run(*args, ok=True):
-    p = sp.run([exe, "--json", *args], capture_output=True, timeout=15)
+def run(*args, ok=True, env=None):
+    p = sp.run([exe, "--json", *args], capture_output=True, timeout=15, env=env)
     r = json.loads(p.stdout)
     assert r["ok"] == ok == (p.returncode == 0), (args, r, p.stderr)
     return r
 
 
-def exercise(s, d, case):
+def exercise(s, d, case, lock):
     s.case = case
     s.layout = layout
     s.payloads = []
@@ -172,6 +176,16 @@ def exercise(s, d, case):
     before = copy.deepcopy(s.inv)
     backup = d / (case + ".json")
     args = [recipe_path, "--map", d / "map.json", "--device", d / "device.json"]
+    if case == "legacy_locked":
+        import fcntl
+
+        legacy = d / ".meowlights" / lock.name
+        legacy.parent.mkdir()
+        with legacy.open("wb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = run("library", "plan", *args, ok=False)
+            assert "busy" in result["error"] and s.reads == 0 and not s.writes
+        return
     if case == "off":
         run("library", "plan", *args, ok=False)
         assert not s.writes
@@ -209,25 +223,36 @@ def exercise(s, d, case):
         fresh = run("library", "plan", *args)
         assert fresh["approval"] != plan["approval"]
     if case == "expired":
-        file = next((d / ".meowlights").glob("*.lock"))
-        data = json.loads(file.read_bytes())
+        data = json.loads(lock.read_bytes())
         data["created"] = 1
-        file.write_text(json.dumps(data))
+        lock.write_text(json.dumps(data))
     if case == "locked":
         import fcntl
 
         other = d / "other.json"
         other.write_bytes((d / "device.json").read_bytes())
         cmd[cmd.index("--device") + 1] = other
-        with next((d / ".meowlights").glob("*.lock")).open("rb") as guard:
+        runtime = d / "runtime"
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        env = {
+            **os.environ,
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_STATE_HOME": str(d / "alt-state"),
+        }
+        with lock.open("rb") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = run(*cmd, ok=False)
+            result = run(*cmd, ok=False, env=env)
             assert "busy" in result["error"] and not s.writes
         return
     if case == "bad_path":
         cmd[cmd.index("--backup") + 1] = os.fsencode(d) + b"/invalid-\xff"
     reads = s.reads
-    report = run(*cmd, ok=case in ("success", "list_only", "append_only"))
+    env = None
+    if case == "list_only" and sys.platform == "linux":
+        runtime = d / "runtime"
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        env = {**os.environ, "XDG_RUNTIME_DIR": str(runtime), "XDG_STATE_HOME": "relative"}
+    report = run(*cmd, ok=case in ("success", "list_only", "append_only"), env=env)
     if case in (
         "changed_list",
         "changed_recipe",
@@ -284,9 +309,33 @@ def exercise(s, d, case):
     assert snap["offline"] and plan["budget"] == snap["budget"] and "approval" not in snap
 
 
-with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Controller) as s:
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    HTTPServer(("127.0.0.1", 0), Controller) as s,
+    ExitStack() as cleanup,
+):
     d = Path(tmp)
-    os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
+    key = hashlib.sha256(uid.encode()).hexdigest() + ".lock"
+    if os.name == "nt":
+        # Windows Known Folders are not redirected by changing HOME. Use a
+        # unique synthetic controller and remove only its own lock files.
+        lock_dir = Path(os.environ["LOCALAPPDATA"]) / "meowlights"
+        legacy_dir = Path(os.environ["USERPROFILE"]) / ".meowlights"
+    else:
+        os.environ["HOME"] = tmp
+        os.environ["XDG_STATE_HOME"] = str(d / "xdg-state")
+        os.environ.pop("XDG_RUNTIME_DIR", None)
+        lock_dir = d / (
+            "Library/Application Support/meowlights"
+            if sys.platform == "darwin"
+            else ".local/state/meowlights"
+        )
+        legacy_dir = d / ".meowlights"
+    lock = lock_dir / "controllers" / key
+    had_legacy = legacy_dir.exists()
+    if os.name == "nt":
+        cleanup.callback(lock.unlink, missing_ok=True)
+        cleanup.callback((legacy_dir / key).unlink, missing_ok=True)
     s.token = base64.b64encode(b"fixture!").decode()
     server = threading.Thread(target=s.serve_forever, args=(0.02,), daemon=True)
     server.start()
@@ -295,7 +344,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Controll
         json.dumps(
             dict(
                 ip="127.0.0.1",
-                uid="TEST",
+                uid=uid,
                 code="TWW400SPP",
                 fw="2.11.0",
                 count=400,
@@ -345,8 +394,13 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Controll
         "append_only",
         "success",
     ):
-        exercise(s, d, case)
+        exercise(s, d, case, lock)
         print("PASS", case)
+    assert lock.is_file() and legacy_dir.exists() == had_legacy
+    if os.name == "posix":
+        assert lock.parent.stat().st_mode & 0o077 == 0
+        exercise(s, d, "legacy_locked", lock)
+        print("PASS legacy_locked")
     wire = d / "amber" / "movie.wrgb"
     wire.write_bytes(b"X" + wire.read_bytes()[1:])
     reads = s.reads

@@ -14,3 +14,7 @@ serde_json.workspace = true
 base64 = "0.22"
 getrandom = "0.4"
 ureq = {version = "3", default-features = false}
+if-addrs = "0.15.0"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+directories = "6"
