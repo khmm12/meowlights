@@ -7,7 +7,8 @@ ADD dist/meowlights-*-linux-arm64.tar.gz /kit/
 
 FROM kit-${TARGETARCH} AS kit
 
-FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+# Pin the multi-platform index, not an individual architecture's manifest.
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 LABEL org.opencontainers.image.source="https://github.com/khmm12/meowlights" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app
