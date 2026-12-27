@@ -1,7 +1,7 @@
 //! Every mutating request is single-shot. There is deliberately no DELETE path.
 use super::{Bundle, Clip, State, Stored};
 use crate::{Target, control::Control, lease::Lease};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, io::Write, path::Path, sync::atomic::AtomicU64};
 
@@ -17,8 +17,15 @@ struct Session<'a> {
     bundle: &'a Bundle,
 }
 impl Session<'_> {
+    fn movie_slots(&self) -> Result<u32> {
+        let slots: u32 = serde_json::from_value(self.api.gestalt()?["max_movies"].clone())
+            .context("controller did not report a valid max_movies capacity")?;
+        ensure!(slots > 1, "controller lacks multi-movie storage");
+        Ok(slots)
+    }
+
     fn read(&mut self) -> Result<State> {
-        let max_movies = serde_json::from_value(self.api.gestalt()?["max_movies"].clone())?;
+        let max_movies = self.movie_slots()?;
         let mode = self.api.mode()?;
         ensure!(
             matches!(mode.as_str(), "playlist" | "effect"),
@@ -161,27 +168,19 @@ impl Session<'_> {
 /// Without approval the only POSTs are authentication. Never switch modes.
 pub fn online(bundle: &Bundle, config: &[u8], approval: Option<Approval<'_>>) -> Result<Value> {
     let pin = Target::parse(config, bundle.map.leds())?;
-    if pin.fw != "2.11.0"
-        || !matches!(
-            (pin.code.as_str(), pin.count),
-            ("TWS600SPP1", 600) | ("TWW400SPP", 400)
-        )
-    {
-        bail!("unverified model/firmware for onboard storage");
-    }
     let mut lease = Lease::acquire(&pin)?;
     if approval.is_none() {
         lease.clear()?;
     }
     let token = AtomicU64::new(0);
-    let mut api = Control::new(&pin, &token);
-    api.identity()?;
-    api.login()?;
     let mut session = Session {
-        api,
+        api: Control::new(&pin, &token),
         pin: &pin,
         bundle,
     };
+    // Login may disrupt another client. Check identity and storage first.
+    session.movie_slots()?;
+    session.api.login()?;
     let state = session.read()?;
     let mut plan = bundle.plan(&state, Some(config))?;
     match approval {

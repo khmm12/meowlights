@@ -17,10 +17,12 @@ from uuid import uuid4
 
 exe = Path(sys.argv[1]).resolve()
 uid = f"TEST-{uuid4()}"
+# A fictional controller: compatibility must not depend on known retail models.
+MODEL, FIRMWARE, LEDS = "TEST-RGBW", "9.8.7", 240
 layout = {
     "source": "2d",
     "synthesized": False,
-    "coordinates": [{"x": i % 20, "y": i // 20} for i in range(400)],
+    "coordinates": [{"x": i % 20, "y": i // 20} for i in range(LEDS)],
 }
 original = {
     "name": "Keep",
@@ -29,7 +31,7 @@ original = {
     "frames_number": 8,
     "fps": 4,
     "descriptor_type": "rgbw_raw",
-    "leds_per_frame": 400,
+    "leds_per_frame": LEDS,
 }
 playlist = {
     "name": "Original",
@@ -60,14 +62,7 @@ class Controller(BaseHTTPRequestHandler):
         s = self.server
         path = self.path.removeprefix("/xled/v1/")
         if path == "gestalt":
-            return self.reply(
-                uuid=uid,
-                product_code="TWW400SPP",
-                number_of_led=400,
-                led_profile="RGBW",
-                bytes_per_led=4,
-                max_movies=5,
-            )
+            return self.reply(**s.gestalt)
         if self.headers.get("X-Auth-Token") != s.token:
             return self.reply(401)
         if path == "movies":
@@ -80,7 +75,7 @@ class Controller(BaseHTTPRequestHandler):
         if path == "led/layout/full":
             return self.reply(**s.layout)
         if path == "fw/version":
-            return self.reply(version="2.11.0")
+            return self.reply(version=s.firmware)
         return self.reply(404)
 
     def do_POST(self):
@@ -88,6 +83,7 @@ class Controller(BaseHTTPRequestHandler):
         path = self.path.removeprefix("/xled/v1/")
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if path == "login":
+            s.logins += 1
             return self.reply(authentication_token=s.token, **{"challenge-response": "echo"})
         if self.headers.get("X-Auth-Token") != s.token:
             return self.reply(401)
@@ -140,6 +136,22 @@ def run(*args, ok=True, env=None):
 
 def exercise(s, d, case, lock):
     s.case = case
+    s.logins = 0
+    s.firmware = FIRMWARE
+    s.gestalt = dict(
+        uuid=uid,
+        product_code=MODEL,
+        number_of_led=LEDS,
+        led_profile="RGBW",
+        bytes_per_led=4,
+        max_movies=5,
+    )
+    if case == "rgb":
+        s.gestalt.update(led_profile="RGB", bytes_per_led=3)
+    if case == "no_storage":
+        del s.gestalt["max_movies"]
+    if case == "single_movie":
+        s.gestalt["max_movies"] = 1
     s.layout = layout
     s.payloads = []
     s.reads = 0
@@ -186,8 +198,12 @@ def exercise(s, d, case, lock):
             result = run("library", "plan", *args, ok=False)
             assert "busy" in result["error"] and s.reads == 0 and not s.writes
         return
-    if case == "off":
-        run("library", "plan", *args, ok=False)
+    if case in ("off", "rgb", "no_storage", "single_movie"):
+        result = run("library", "plan", *args, ok=False)
+        if case != "off":
+            assert s.logins == 0
+        if case == "no_storage":
+            assert "max_movies" in result["error"]
         assert not s.writes
         return
     plan = run("library", "plan", *args)
@@ -209,6 +225,12 @@ def exercise(s, d, case, lock):
         return
     if case == "stale":
         s.inv["available_frames"] += 1
+    if case == "changed_uid":
+        s.gestalt["uuid"] = "OTHER"
+    if case == "changed_model":
+        s.gestalt["product_code"] = "OTHER"
+    if case == "changed_fw":
+        s.firmware = "changed"
     if case == "changed_list":
         s.pl["entries"][0]["duration"] += 1
     if case == "changed_recipe":
@@ -254,6 +276,9 @@ def exercise(s, d, case, lock):
         env = {**os.environ, "XDG_RUNTIME_DIR": str(runtime), "XDG_STATE_HOME": "relative"}
     report = run(*cmd, ok=case in ("success", "list_only", "append_only"), env=env)
     if case in (
+        "changed_uid",
+        "changed_model",
+        "changed_fw",
         "changed_list",
         "changed_recipe",
         "stale",
@@ -345,9 +370,9 @@ with (
             dict(
                 ip="127.0.0.1",
                 uid=uid,
-                code="TWW400SPP",
-                fw="2.11.0",
-                count=400,
+                code=MODEL,
+                fw=FIRMWARE,
+                count=LEDS,
                 playlist="LIST",
                 http_port=s.server_port,
                 udp_port=7777,
@@ -376,6 +401,12 @@ with (
         "space",
         "slots",
         "off",
+        "rgb",
+        "no_storage",
+        "single_movie",
+        "changed_uid",
+        "changed_model",
+        "changed_fw",
         "stale",
         "no_consent",
         "remap",
