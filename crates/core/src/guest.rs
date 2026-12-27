@@ -47,7 +47,7 @@ fn prepare(
     mem.write(&mut store, ptr as usize, &data)?;
     Ok((store, mem, guest))
 }
-/// Evaluate an ABI v1 transition once, expanding unique samples to wire order.
+/// Call `ml_transition_v1` once to compute a static arrival mask, then map each site to its LED addresses.
 pub fn arrival(layout: &crate::Layout, code: &[u8]) -> Result<Vec<f32>> {
     let (mut store, mem, guest) = prepare(code, layout.sites())?;
     let mask = guest.get_typed_func::<(), i32>(&store, "ml_transition_v1")?;

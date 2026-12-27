@@ -31,6 +31,8 @@ done
 
 ### Reuse a recorded scene
 
+**Breaking change in 0.10:** `layout` now hashes a binary record, not JSON. Recompute it only with the verified original map, update recorded scenes and reapprove the result after comparing `wire_sha256`. Old fingerprints are rejected. The input to SHA-256 is ASCII `meowlights/layout`, bytes `00 01`, one byte (2 or 3 for surface dimension), site and LED counts (u32), normalized (X, Y, Z, U) coordinates (f32, zero is +0) in logical order, then one zero-based site index (u32) per physical address. All multibyte values are little-endian. Use the exact U seen by masks; do not reconstruct it from rounded XYZ.
+
 A trusted local score can mix `.wrgb` clips with procedural scenes. Use `./meowlights --json inspect --map tree.json` on the **original** capture. Paste the `layout` fingerprint (not `map_sha256`) in place of `LAYOUT` below. Set `fps` to the clip's recording rate, not the output rate.
 
 ```json

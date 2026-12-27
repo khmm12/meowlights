@@ -1,8 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
 
-// Reference digests from the original Go renderer on synthetic maps.
-const LAYOUT: &str = "df19d2b97aaaa58e7e24516735bb516005a22abeda6bf3ae4a91c1950664d2a4";
+// Binary layout v1: two normalized sites, three physical addresses.
+const LAYOUT: &str = "84c46acc894e25e3ba43f48680e8f2051f40c7e1fc91f3c4ba080f4bf34f5377";
 fn map() -> Layout {
     Layout::parse(
         br#"{
@@ -20,25 +20,28 @@ fn recording(scene: Value, bytes: &[u8]) -> Result<Snapshot> {
     Snapshot::resolve(&raw, |_, _| Ok(bytes.to_vec()))
 }
 #[test]
-fn go_layout_fingerprints() {
+fn binary_layout_fingerprint_is_stable_and_wire_specific() {
     assert_eq!(layout_fingerprint(&map()), LAYOUT);
-    // Include both fixed-point and exponential float32 representations.
-    let small = Layout::parse(
-        br#"{
-        "source":"2d","synthesized":false,
-        "coordinates":[{"x":1,"y":1},{"x":0,"y":0},{"x":0.50000005,"y":0.000001}]
-    }"#,
-    )
-    .unwrap();
-    assert_eq!(
-        layout_fingerprint(&small),
-        "4408908fbc5ca9816ec04ce981de1e9dd1986b99d9b84a483dbc9e6b2a8031f1"
-    );
-    let spruce = Layout::parse(include_bytes!("../../../examples/spruce.json")).unwrap();
-    assert_eq!(
-        layout_fingerprint(&spruce),
-        "27f7a8fa2bea6942c285d270eed32dcf5bd05102ded210f8359bde1133b5d6b6"
-    );
+    let scaled = Layout::parse(br#"{"source":"2d","synthesized":false,"coordinates":[{"x":9,"y":8},{"x":2,"y":2},{"x":9,"y":8}]}"#).unwrap();
+    assert_eq!(layout_fingerprint(&scaled), LAYOUT);
+    let remapped = Layout::parse(br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1},{"x":1,"y":1}]}"#).unwrap();
+    assert_ne!(layout_fingerprint(&remapped), LAYOUT);
+}
+#[test]
+fn layout_binds_the_exact_coordinates_seen_by_masks() {
+    // Two nearby positions round to the same X, but retain distinct U values.
+    let layout = |x: f64| {
+        Layout::parse(
+            &serde_json::to_vec(&json!({"source":"2d","synthesized":false,
+        "coordinates":[{"x":0,"y":0},{"x":x,"y":0.5},{"x":1,"y":1}]}))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let (a, b) = (layout(0.), layout(1e-9));
+    assert_eq!(&a.sites()[1][..3], &b.sites()[1][..3]);
+    assert_ne!(a.sites()[1][3], b.sites()[1][3]);
+    assert_ne!(layout_fingerprint(&a), layout_fingerprint(&b));
 }
 #[test]
 fn interpolates_wire_channels_and_wraps() {

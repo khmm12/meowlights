@@ -78,7 +78,7 @@ impl Layout {
             };
             samples.push(([x as f32, y as f32, z as f32, u as f32], i));
         }
-        // Same logical order as MeowLights v1, independent of wire address.
+        // Canonical logical order, independent of wire address.
         samples.sort_by(|(a, _), (b, _)| {
             [a[1], a[0], a[2], a[3]]
                 .partial_cmp(&[b[1], b[0], b[2], b[3]])

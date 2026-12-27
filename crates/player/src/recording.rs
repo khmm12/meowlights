@@ -2,32 +2,24 @@ use anyhow::{Result, ensure};
 use meowlights_core::Layout;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the Go v1 layout JSON (normalized sites and physical wire order).
+/// Bind all four coordinates seen by effects and masks, including U, which
+/// is computed before XYZ is narrowed to f32. Layout indices fit in u32.
 pub fn layout_fingerprint(map: &Layout) -> String {
-    let mut json = br#"{"Sites":["#.to_vec();
-    for (i, site) in map.sites().iter().enumerate() {
-        if i != 0 {
-            json.push(b',');
+    let mut hash = Sha256::new();
+    hash.update(b"meowlights/layout\0\x01");
+    hash.update([if map.volume() { 3 } else { 2 }]);
+    hash.update((map.sites().len() as u32).to_le_bytes());
+    hash.update((map.leds() as u32).to_le_bytes());
+    for site in map.sites() {
+        for &coord in site {
+            let canonical = if coord == 0. { 0. } else { coord };
+            hash.update(canonical.to_le_bytes());
         }
-        json.push(b'{');
-        for (j, value) in site.iter().enumerate() {
-            if j != 0 {
-                json.push(b',');
-            }
-            json.extend_from_slice(&[b'"', b"XYZU"[j], b'"', b':']);
-            // Go emits shortest round-trip float32 decimals, without the .0
-            // that serde_json appends to integral values. Never widen to f64.
-            serde_json::to_writer(&mut json, value).unwrap();
-            if json.ends_with(b".0") {
-                json.truncate(json.len() - 2);
-            }
-        }
-        json.push(b'}');
     }
-    json.extend_from_slice(br#"],"Wire":"#);
-    serde_json::to_writer(&mut json, map.wire()).unwrap();
-    json.push(b'}');
-    format!("{:x}", Sha256::digest(json))
+    for &site in map.wire() {
+        hash.update((site as u32).to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 pub(super) struct Recording<'a> {
