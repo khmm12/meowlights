@@ -4,7 +4,8 @@ mod devices;
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use meowlights_connect::{Client, Role};
+use meowlights_client::Client;
+use meowlights_protocol::Role;
 use meowlights_studio::{Project, Score, Workspace};
 use rmcp::{
     ServerHandler, ServiceExt,

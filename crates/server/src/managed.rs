@@ -1,8 +1,9 @@
 //! One writer prepares immutable players off the playback path. Only an idle
 //! output can be replaced; other sessions and their controller leases survive.
 use super::{Deck, Output, Player, Service, Workspace, auth};
-use crate::devices::{self, Command, Device, Edit, Registry};
+use crate::devices::{self, Device, Edit, Registry};
 use anyhow::{Context, Result, ensure};
+use meowlights_protocol::DeviceCommand as Command;
 use meowlights_studio::{Target, bounded, digest};
 use meowlights_twinkly::{Controller, discovery::Options};
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use std::{
 
 mod files;
 mod group;
-pub(super) use files::Files;
+pub(super) use files::{ConfigError, Files};
 
 #[derive(Clone)]
 struct Entry {

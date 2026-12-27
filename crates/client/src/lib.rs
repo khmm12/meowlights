@@ -1,10 +1,10 @@
-use super::{
-    auth::{Credential, Role},
-    devices::Command,
-    private, valid, valid_target,
-};
+//! Paired HTTPS client. Only the server knows controller addresses and pins.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
+use meowlights_protocol::{
+    ConfigCommand, Credential, DeviceCommand, Endpoint, Play, Pull, Role, Stop, check_private,
+    valid_digest, valid_target,
+};
 use meowlights_studio::{Project, Target, bounded, digest, save};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, path::Path, time::Duration};
@@ -18,9 +18,9 @@ impl Client {
     pub fn open(path: &Path) -> Result<Self> {
         let credential: Credential = serde_json::from_slice(&bounded(path)?)
             .map_err(|_| anyhow::anyhow!("invalid profile"))?;
-        private(credential.endpoint.listen)?;
+        check_private(credential.endpoint.listen)?;
         ensure!(
-            valid(&credential.id) && valid(&credential.token),
+            valid_digest(&credential.id) && valid_digest(&credential.token),
             "invalid profile"
         );
         let agent = agent(&credential.endpoint)?;
@@ -28,15 +28,15 @@ impl Client {
     }
 }
 
-pub fn health(state: &Path) -> Result<Value> {
-    let endpoint = super::auth::endpoint(state)?;
-    let reply = agent(&endpoint)?
+pub fn health(endpoint: &Endpoint) -> Result<Value> {
+    check_private(endpoint.listen)?;
+    let reply = agent(endpoint)?
         .get(format!("https://{}/healthz", endpoint.listen))
         .call()?;
     ensure!(reply.status().is_success(), "server is not ready");
     Ok(json!({"ok":true}))
 }
-fn agent(endpoint: &super::Endpoint) -> Result<ureq::Agent> {
+fn agent(endpoint: &Endpoint) -> Result<ureq::Agent> {
     let der = B64.decode(&endpoint.certificate)?;
     let roots = RootCerts::new_with_certs(&[Certificate::from_der(&der).to_owned()]);
     let tls = TlsConfig::builder()
@@ -111,7 +111,7 @@ impl Client {
             .limit(8 << 20)
             .read_to_vec()?)
     }
-    fn request(&self, action: &str, body: Value) -> Result<Value> {
+    fn request(&self, action: &str, body: impl serde::Serialize) -> Result<Value> {
         let reply = self.post(action, &serde_json::to_vec(&body)?)?;
         Ok(serde_json::from_slice(&reply)?)
     }
@@ -171,34 +171,41 @@ impl Client {
         self.request("list", json!({}))
     }
     /// Ask the paired server to use its own discovery scope and private state.
-    pub fn devices(&self, command: Command) -> Result<Value> {
+    pub fn devices(&self, command: DeviceCommand) -> Result<Value> {
         match &command {
-            Command::Add { id, .. } | Command::Refresh { id } | Command::Assign { id, .. } => {
+            DeviceCommand::Add { id, .. }
+            | DeviceCommand::Refresh { id }
+            | DeviceCommand::Assign { id, .. } => {
                 ensure!(valid_target(id), "invalid device ID");
             }
-            Command::Discover {} | Command::List {} => {}
+            DeviceCommand::Discover {} | DeviceCommand::List {} => {}
         }
-        if let Command::Assign { revision, .. } = &command {
+        if let DeviceCommand::Assign { revision, .. } = &command {
             ensure!(
-                valid(revision),
+                valid_digest(revision),
                 "expected a published project revision, not a path"
             );
         }
-        self.request("devices", serde_json::to_value(command)?)
+        self.request("devices", command)
     }
     /// Read or update the paired server's YAML configuration as an operator.
-    pub fn config(&self, command: super::config::Command) -> Result<Value> {
-        if let super::config::Command::SetSceneTransition { transition, .. } = &command {
+    pub fn config(&self, command: ConfigCommand) -> Result<Value> {
+        if let ConfigCommand::SetSceneTransition { transition, .. } = &command {
             ensure!(
                 transition.feather.is_none_or(f64::is_finite),
                 "expected a finite feather"
             );
         }
-        self.request("config", serde_json::to_value(command)?)
+        self.request("config", command)
     }
     pub fn pull(&self, revision: &str) -> Result<Project> {
-        ensure!(valid(revision), "invalid revision");
-        let raw = self.post("pull", &serde_json::to_vec(&json!({"revision":revision}))?)?;
+        ensure!(valid_digest(revision), "invalid revision");
+        let raw = self.post(
+            "pull",
+            &serde_json::to_vec(&Pull {
+                revision: revision.into(),
+            })?,
+        )?;
         ensure!(digest(&raw) == revision, "revision mismatch");
         Project::parse(&raw)
     }
@@ -214,11 +221,19 @@ impl Client {
     pub fn play(&self, target: Option<&str>, revision: &str, instance: &str) -> Result<Value> {
         self.request(
             &player_path(target, "play")?,
-            json!({"revision":revision,"instance":instance}),
+            Play {
+                revision: revision.into(),
+                instance: instance.into(),
+            },
         )
     }
     pub fn stop(&self, target: Option<&str>, session: &str) -> Result<Value> {
-        self.request(&player_path(target, "stop")?, json!({"session":session}))
+        self.request(
+            &player_path(target, "stop")?,
+            Stop {
+                session: session.into(),
+            },
+        )
     }
 }
 pub fn pair(invite: &Path, profile: &Path) -> Result<Value> {

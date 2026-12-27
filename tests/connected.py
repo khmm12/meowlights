@@ -83,6 +83,15 @@ def run(root):
     def remote(role, op, *args, bad=False):
         return cli("remote", "--profile", root / role, op, *args, bad=bad)
 
+    # A bad endpoint takes precedence over malformed credentials in CLI errors.
+    invalid = {
+        "endpoint": {"listen": "127.0.0.1:0", "certificate": ""},
+        "id": "bad",
+        "token": "bad",
+    }
+    (root / "invalid").write_text(json.dumps(invalid))
+    assert "fixed port" in remote("invalid", "status", bad=True)["error"]
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

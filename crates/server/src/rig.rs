@@ -1,9 +1,10 @@
 //! Local installation manifest. All targets are validated and frozen before any
 //! worker contacts hardware. No approval or controller path is part of the API.
 use super::{Deck, Output, Player, Settings, auth};
-use crate::{player::Timeline, valid_target};
+use crate::sessions::Timeline;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
+use meowlights_protocol::valid_target;
 use meowlights_studio::{DEMO, Project, Target, Workspace, bounded, parent};
 use meowlights_twinkly::Controller;
 use serde::Deserialize;

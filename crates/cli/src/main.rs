@@ -1,10 +1,11 @@
 mod author;
 mod config;
-mod connected;
 mod device;
 mod export;
 mod library;
 mod paths;
+mod remote;
+mod server;
 mod show;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -57,7 +58,7 @@ enum Action {
     /// Manage a private HTTPS library and its local trust policy
     Server {
         #[command(subcommand)]
-        command: connected::Server,
+        command: server::Server,
     },
     /// Validate, render or edit declarative YAML configuration
     Config {
@@ -80,7 +81,7 @@ enum Action {
         #[arg(long)]
         target: Option<String>,
         #[command(subcommand)]
-        command: connected::Remote,
+        command: remote::Remote,
     },
     /// Agent Kit over stdio. Offline unless --profile is supplied.
     Mcp {
@@ -205,7 +206,7 @@ fn main() {
             .map_or_else(paths::workspace, Ok)
             .and_then(|workspace| {
                 if let Some(path) = profile {
-                    meowlights_mcp::connected(&workspace, meowlights_connect::Client::open(&path)?)
+                    meowlights_mcp::connected(&workspace, meowlights_client::Client::open(&path)?)
                 } else {
                     let target = Target::open(map.as_deref())?;
                     meowlights_mcp::serve(Workspace::open(&workspace, target)?)
@@ -236,7 +237,7 @@ fn run(cmd: Action) -> Result<Value> {
         Action::Server { command } => command.run(),
         Action::Config { command } => command.run(),
         Action::Device(device) => device.run(),
-        Action::Pair { invite, profile } => meowlights_connect::pair(&invite, &profile),
+        Action::Pair { invite, profile } => meowlights_client::pair(&invite, &profile),
         Action::Remote {
             profile,
             target,
@@ -566,7 +567,7 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            matches!(cli.command, Action::Remote { target: Some(id), command: connected::Remote::Status, .. } if id == "fir-west")
+            matches!(cli.command, Action::Remote { target: Some(id), command: remote::Remote::Status, .. } if id == "fir-west")
         );
     }
 }

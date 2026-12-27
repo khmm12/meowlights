@@ -1,12 +1,10 @@
 //! Adapter for a YAML installation. Only saved enrollment records come from
 //! devices.json. No generated score or assignment is persisted to server state.
 use super::{Deck, Desired, Entries, Entry, Managed, Service, Workspace, auth, devices};
-use crate::{
-    config::{self, Command, Installation, Tree},
-    player::Timeline,
-    server::Code,
-};
+use crate::sessions::Timeline;
 use anyhow::{Context, Result, ensure};
+use meowlights_config::{self as config, Installation, Tree};
+use meowlights_protocol::ConfigCommand as Command;
 use meowlights_studio::{Target, bounded, digest};
 use serde_json::{Value, json};
 use std::{
@@ -25,9 +23,9 @@ fn groups(root: &config::Root) -> Groups {
         .filter_map(|(id, b)| Some((id.clone(), b.sync.clone()?)))
         .collect()
 }
-pub(in crate::server) struct Files {
+pub(crate) struct Files {
     path: PathBuf,
-    pub(in crate::server) startup: config::Server,
+    pub(crate) startup: config::Server,
     groups: Groups,
     code: String,
     locked: AtomicBool,
@@ -36,9 +34,9 @@ pub(in crate::server) struct Files {
     report: RwLock<Value>,
 }
 impl Files {
-    pub(in crate::server) fn open(path: PathBuf, forced: bool) -> Result<Self> {
+    pub(crate) fn open(path: PathBuf, forced: bool) -> Result<Self> {
         let tree = Tree::read(&path)?;
-        let root = config::Root::parse(&tree.main)?;
+        let root = tree.root()?;
         Ok(Self {
             path,
             groups: groups(&root),
@@ -50,7 +48,7 @@ impl Files {
             report: RwLock::new(Value::Null),
         })
     }
-    pub(in crate::server) fn status(&self) -> Value {
+    pub(crate) fn status(&self) -> Value {
         let mut summary = self.report.read().unwrap().clone();
         summary["read_only"] = json!(self.locked.load(Ordering::Acquire));
         summary["restart_required"] = json!(self.restart.load(Ordering::Acquire));
@@ -63,7 +61,7 @@ impl Files {
         }
     }
     fn policy(&self, tree: &Tree) -> Result<()> {
-        let root = config::Root::parse(&tree.main)?;
+        let root = tree.root()?;
         self.observe(&root);
         // A server-side edit cannot loosen policy, change listeners/clocks,
         // or silently introduce newly edited executable code into an auto-show.
@@ -87,6 +85,11 @@ fn enrollment(svc: &Service) -> Result<(String, devices::Registry)> {
     let data = bounded(&path)?;
     Ok((digest(&data), devices::Registry::parse(&data)?))
 }
+pub(crate) enum ConfigError {
+    Forbidden,
+    Conflict,
+}
+
 impl Managed {
     fn build_files(
         &self,
@@ -285,19 +288,19 @@ impl Managed {
         );
         Ok(())
     }
-    pub(in crate::server) fn configure(
+    pub(crate) fn configure(
         &self,
         svc: &Service,
         cmd: Command,
         grant: &str,
-    ) -> Result<Value, Code> {
-        let files = self.files.as_ref().ok_or(Code::FORBIDDEN)?;
-        let mut desired = self.desired.try_lock().map_err(|_| Code::CONFLICT)?;
+    ) -> Result<Value, ConfigError> {
+        let files = self.files.as_ref().ok_or(ConfigError::Forbidden)?;
+        let mut desired = self.desired.try_lock().map_err(|_| ConfigError::Conflict)?;
         let write = !matches!(cmd, Command::Get {});
         if write && files.locked.load(Ordering::Acquire) {
-            return Err(Code::FORBIDDEN);
+            return Err(ConfigError::Forbidden);
         }
-        let conflict = |_| Code::CONFLICT;
+        let conflict = |_| ConfigError::Conflict;
         let (pins, registry) = enrollment(svc).map_err(conflict)?;
         let mut entries = None;
         let result = config::transaction(

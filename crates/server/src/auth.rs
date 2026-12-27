@@ -1,7 +1,7 @@
 //! One invitation, one scoped grant. Only hashes of bearer tokens live in server state.
-use super::{Endpoint, private, valid};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
+use meowlights_protocol::{Credential, Endpoint, Role, check_private, valid_digest};
 use meowlights_studio::{bounded, digest, save};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,39 +12,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Reader,
-    Author,
-    Operator,
-}
-impl Role {
-    pub fn writes(self) -> bool {
-        self != Self::Reader
-    }
-    pub fn controls(self) -> bool {
-        self == Self::Operator
-    }
-}
-impl std::str::FromStr for Role {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "reader" => Ok(Self::Reader),
-            "author" => Ok(Self::Author),
-            "operator" => Ok(Self::Operator),
-            _ => Err("expected reader, author or operator".into()),
-        }
-    }
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Credential {
-    pub endpoint: Endpoint,
-    pub id: String,
-    pub token: String,
-}
 #[derive(Serialize, Deserialize)]
 struct Grant {
     role: Role,
@@ -59,13 +26,13 @@ pub(crate) fn random() -> Result<String> {
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
     Ok(digest(&bytes))
 }
-pub(crate) fn endpoint(state: &Path) -> Result<Endpoint> {
+pub fn endpoint(state: &Path) -> Result<Endpoint> {
     let e: Endpoint = serde_json::from_slice(&bounded(&state.join("endpoint.json"))?)?;
-    private(e.listen)?;
+    check_private(e.listen)?;
     Ok(e)
 }
 pub fn init(state: &Path, listen: SocketAddrV4) -> Result<Value> {
-    private(listen)?;
+    check_private(listen)?;
     let identity = rcgen::generate_simple_self_signed(vec![listen.ip().to_string()])?;
     let e = Endpoint {
         listen,
@@ -123,7 +90,7 @@ pub(crate) fn active(state: &Path, id: &str) -> bool {
 }
 pub fn revoke(state: &Path, id: &str) -> Result<Value> {
     ensure!(
-        valid(id) && state.join("invites").join(id).is_file(),
+        valid_digest(id) && state.join("invites").join(id).is_file(),
         "unknown grant"
     );
     let path = state.join("revoked").join(id);
@@ -138,7 +105,10 @@ fn check(state: &Path, auth: &str, pair: bool) -> Result<(String, Grant)> {
         .strip_prefix("Bearer ")
         .and_then(|s| s.split_once('.'))
         .context("missing credential")?;
-    ensure!(valid(id) && valid(token), "invalid credential");
+    ensure!(
+        valid_digest(id) && valid_digest(token),
+        "invalid credential"
+    );
     ensure!(!state.join("revoked").join(id).try_exists()?, "revoked");
     let file = state.join(if pair { "invites" } else { "grants" }).join(id);
     let grant: Grant = serde_json::from_slice(&bounded(&file)?)?;

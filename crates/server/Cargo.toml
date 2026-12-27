@@ -1,0 +1,27 @@
+[package]
+name = "meowlights-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+base64 = "0.22"
+getrandom = "0.4"
+hyper-util = { version = "0.1", features = ["tokio"] }
+mdns-sd = { version = "0.23.1", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+meowlights-config = { path = "../config" }
+meowlights-core = { path = "../core" }
+meowlights-player = { path = "../player" }
+meowlights-protocol = { path = "../protocol" }
+meowlights-studio = { path = "../studio" }
+meowlights-twinkly = { path = "../twinkly" }

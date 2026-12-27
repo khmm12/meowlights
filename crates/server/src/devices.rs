@@ -1,9 +1,10 @@
 //! Desired devices, distinct from the runtime and from the portable project library.
 //! All writers share this transaction. The wire format cannot name a local path,
 //! choose a network address, supply a pin, or change the server's discovery scope.
-use crate::{auth, valid, valid_target};
+use crate::auth;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
+use meowlights_protocol::{DeviceCommand as Command, valid_digest, valid_target};
 use meowlights_studio::{Render, Target, Workspace, bounded, digest};
 use meowlights_twinkly::{
     Controller,
@@ -18,25 +19,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    Discover {},
-    List {},
-    Add {
-        selector: String,
-        id: String,
-    },
-    Refresh {
-        id: String,
-    },
-    Assign {
-        id: String,
-        revision: String,
-        follow_playlist: bool,
-    },
-}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -215,7 +197,10 @@ impl Registry {
                 revision,
                 follow_playlist,
             }) => {
-                ensure!(valid(&revision), "expected a published project revision");
+                ensure!(
+                    valid_digest(&revision),
+                    "expected a published project revision"
+                );
                 self.device(&id)?.assignment = Some(Assignment {
                     source: Source::Project(revision),
                     follow_playlist,

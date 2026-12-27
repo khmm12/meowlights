@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/sdk", "crates/cli", "crates/player", "crates/twinkly", "crates/studio", "crates/mcp", "crates/connect"]
+members = ["crates/*"]
 default-members = ["crates/cli"]
 
 [workspace.package]

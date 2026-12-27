@@ -1,7 +1,7 @@
 //! Operator-only tools. The paired server owns discovery, credentials and pins;
 //! these calls never act on the tool runner's network or local files.
 use super::Studio;
-use meowlights_connect::devices::Command;
+use meowlights_protocol::DeviceCommand as Command;
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;

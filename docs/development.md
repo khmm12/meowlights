@@ -12,11 +12,20 @@ cargo build --release --locked
 
 In the binary kit, use `./meowlights` instead of `./target/release/meowlights` and skip the build. Use a fresh output name each time. Only MP4 output needs FFmpeg.
 
+## Workspace map
+
+`crates/cli` builds the single `meowlights` binary. Follow `server run` from `crates/cli/src/server.rs` to `crates/server/src/startup.rs` (TLS listener and workers), then `http.rs` (routes and authorization). Inside `server`, `managed` applies configuration changes and `sessions` owns playback on each output. `twinkly` implements controller I/O.
+
+- `protocol` defines shared requests and roles. `client` calls the private API over HTTPS. Both `cli` and `mcp` use it; MCP does not link the server or controller driver.
+- `config` reads, validates and edits YAML offline. It compiles playlists into portable `studio` projects. `studio` also provides rendering and previews for CLI and MCP.
+- `player` computes the timeline and blends scenes without controlling hardware. `core` handles geometry and the Lua/WASM runtimes. `sdk` is the Rust interface for guest modules.
+
 ## Development and limits
 
-`crates/core` normalizes coordinates and runs both backends. `crates/studio` renders projects, metrics and previews for both `crates/cli` and `crates/mcp`. CLI also exports files. The [CI workflow](../.github/workflows/ci.yml) runs on Linux, including the MP4 smoke test. Build [the sample modules and transitions](playback.md) first. Then run with Python 3.10+ and FFmpeg:
+The [CI workflow](../.github/workflows/ci.yml) runs on Linux, including the MP4 smoke test. Build [the sample modules and transitions](playback.md) first. Then run with Python 3.10+ and FFmpeg:
 
 ```sh
+python3 scripts/check_architecture.py
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --release

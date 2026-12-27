@@ -14,8 +14,8 @@ use tempfile::NamedTempFile;
 
 const YAML_LIMIT: usize = 256 << 10;
 type Files = BTreeMap<String, Vec<u8>>;
-pub(crate) struct Tree {
-    pub(crate) main: Vec<u8>,
+pub struct Tree {
+    pub(super) main: Vec<u8>,
     pub(super) playlists: Files,
     pub(super) assets: Files,
 }
@@ -37,7 +37,11 @@ pub(super) fn root(path: &Path) -> Result<Root> {
     Root::parse(&read(path, YAML_LIMIT)?)
 }
 impl Tree {
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    /// Parse only the startup policy and bindings, before compiling any effects.
+    pub fn root(&self) -> Result<Root> {
+        Root::parse(&self.main)
+    }
+    pub fn read(path: &Path) -> Result<Self> {
         let mut tree = Self {
             main: read(path, YAML_LIMIT)?,
             playlists: Files::new(),
@@ -81,10 +85,10 @@ impl Tree {
         }
         Ok(tree)
     }
-    pub(crate) fn code_hash(&self) -> String {
+    pub fn code_hash(&self) -> String {
         hash(&self.assets)
     }
-    pub(crate) fn revision(&self) -> String {
+    pub fn revision(&self) -> String {
         let mut h = Sha256::new();
         h.update(Sha256::digest(&self.main));
         h.update(hash(&self.playlists));
@@ -125,7 +129,7 @@ fn writer(path: &Path) -> Result<Writer> {
 }
 /// Validate the candidate in memory. Publish one file only after rechecking the
 /// original bytes and the operator. Other editors should take the same lock.
-pub(crate) fn transaction(
+pub fn transaction(
     path: &Path,
     cmd: Command,
     observe: impl Fn(&Root),
@@ -133,7 +137,7 @@ pub(crate) fn transaction(
     authorize: impl FnOnce() -> Result<()>,
 ) -> Result<Installation> {
     let mut tree = Tree::read(path)?;
-    observe(&Root::parse(&tree.main)?);
+    observe(&tree.root()?);
     let before = Installation::compile(&tree)?;
     if matches!(cmd, Command::Get {}) {
         prepare(&tree, &before)?;
@@ -199,7 +203,7 @@ pub(crate) fn transaction(
     }
     out.as_file().sync_all()?;
     let current = Tree::read(path)?;
-    observe(&Root::parse(&current.main)?);
+    observe(&current.root()?);
     ensure!(
         current.revision() == expected,
         "configuration changed during edit"

@@ -5,8 +5,8 @@ mod playlist;
 #[cfg(test)]
 mod tests;
 mod tree;
-use crate::{private, valid_target};
 use anyhow::{Context, Result, ensure};
+use meowlights_protocol::{ConfigCommand as Command, check_private, valid_target};
 use meowlights_studio::{Project, Render, Target, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,34 +15,8 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
 };
-pub(crate) use tree::Tree;
+pub use tree::Tree;
 
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    Get {},
-    Assign {
-        id: String,
-        playlist: String,
-        if_revision: String,
-    },
-    SetSceneTransition {
-        playlist: String,
-        scene_index: usize,
-        transition: Transition,
-        if_revision: String,
-    },
-}
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Transition {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub feather: Option<f64>,
-}
 #[derive(Deserialize, Serialize, Default, PartialEq, Clone)]
 #[serde(deny_unknown_fields, default)]
 struct Metrics {
@@ -51,7 +25,7 @@ struct Metrics {
 }
 #[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields, default)]
-pub(crate) struct Server {
+pub struct Server {
     pub listen: SocketAddrV4,
     pub read_only: bool,
     pub fps: u32,
@@ -76,7 +50,7 @@ impl Server {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Binding {
+pub struct Binding {
     pub uid: String,
     pub playlist: Option<String>,
     #[serde(default)]
@@ -86,26 +60,26 @@ pub(crate) struct Binding {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Root {
+pub struct Root {
     version: u32,
     #[serde(default)]
     pub server: Server,
     pub devices: BTreeMap<String, Binding>,
 }
 impl Root {
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+    fn parse(bytes: &[u8]) -> Result<Self> {
         let root: Self = document::parse(bytes).context("invalid installation YAML")?;
         ensure!(
             root.version == 1 && root.devices.len() <= 32,
             "expected version 1 and at most 32 devices"
         );
-        private(root.server.listen)?;
+        check_private(root.server.listen)?;
         ensure!(
             (1..=60).contains(&root.server.fps),
             "server.fps must be 1..60"
         );
         if let Some(ip) = root.server.metrics.peer {
-            private(SocketAddrV4::new(ip, 1))?;
+            check_private(SocketAddrV4::new(ip, 1))?;
         }
         let mut pins = BTreeSet::new();
         for (id, b) in &root.devices {
@@ -132,12 +106,12 @@ impl Root {
 pub fn listen(path: &Path) -> Result<SocketAddrV4> {
     Ok(tree::root(path)?.server.listen)
 }
-pub(crate) struct Track {
+pub struct Track {
     pub project: Project,
     pub revision: String,
-    pub seconds: u64,
+    seconds: u64,
 }
-pub(crate) struct Installation {
+pub struct Installation {
     pub root: Root,
     pub tracks: BTreeMap<String, Track>,
     pub revision: String,
@@ -154,8 +128,8 @@ impl Installation {
         }
         self
     }
-    pub(crate) fn compile(tree: &Tree) -> Result<Self> {
-        let root = Root::parse(&tree.main)?;
+    pub fn compile(tree: &Tree) -> Result<Self> {
+        let root = tree.root()?;
         let mut tracks = BTreeMap::new();
         let mut playlists = BTreeMap::new();
         let mut remaining = 32usize << 20;
@@ -205,14 +179,14 @@ impl Installation {
             warning: None,
         })
     }
-    pub(crate) fn describe(&self, forced: bool) -> Value {
+    pub fn describe(&self, forced: bool) -> Value {
         let mut reply = json!({"ok":true,"revision":self.revision,"server":self.root.server,"read_only":forced||self.root.server.read_only,"devices":self.root.devices,"playlists":self.playlists});
         if let Some(warning) = self.warning {
             reply["warning"] = json!(warning);
         }
         reply
     }
-    pub(crate) fn rehearse(&self, assigned: &BTreeSet<&str>) -> Result<()> {
+    pub fn rehearse(&self, assigned: &BTreeSet<&str>) -> Result<()> {
         let demo = Target::open(None)?;
         for (name, track) in &self.tracks {
             if !assigned.contains(name.as_str()) {
@@ -244,4 +218,4 @@ pub fn local(path: &Path, command: Command) -> Result<Value> {
     )?;
     Ok(config.describe(false))
 }
-pub(crate) use tree::transaction;
+pub use tree::transaction;

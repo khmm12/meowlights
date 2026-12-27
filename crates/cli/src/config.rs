@@ -1,10 +1,9 @@
 use crate::{paths, show};
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use meowlights_connect::{
-    Client,
-    config::{self, Command, Transition},
-};
+use meowlights_client::Client;
+use meowlights_config as config;
+use meowlights_protocol::{ConfigCommand as Command, Transition};
 use meowlights_studio::Target;
 use serde_json::Value;
 use std::path::PathBuf;

@@ -28,6 +28,7 @@ jobs:
           ruff format --check tests scripts
           ruff check tests scripts
           python3 scripts/check_docs.py
+          python3 scripts/check_architecture.py
       - name: Lint GitHub Actions
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 

@@ -5,29 +5,31 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-
 [[bin]]
 name = "meowlights"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-meowlights-connect = {path = "../connect"}
-meowlights-studio = {path = "../studio"}
-meowlights-mcp = {path = "../mcp"}
-meowlights-core = {path = "../core"}
-serde_json.workspace = true
-clap = {version = "4", features = ["derive"]}
-meowlights-player = {path = "../player"}
-meowlights-twinkly = {path = "../twinkly"}
-tempfile = "3"
+clap = { version = "4", features = ["derive"] }
 directories = "6"
+serde_json.workspace = true
+tempfile = "3"
+meowlights-client = { path = "../client" }
+meowlights-config = { path = "../config" }
+meowlights-core = { path = "../core" }
+meowlights-mcp = { path = "../mcp" }
+meowlights-player = { path = "../player" }
+meowlights-protocol = { path = "../protocol" }
+meowlights-server = { path = "../server" }
+meowlights-studio = { path = "../studio" }
+meowlights-twinkly = { path = "../twinkly" }
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = {version = "0.4", default-features = false}
+signal-hook = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-ctrlc = {version = "3", features = ["termination"]}
+ctrlc = { version = "3", features = ["termination"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }

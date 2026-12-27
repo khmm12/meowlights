@@ -12,11 +12,20 @@ cargo build --release --locked
 
 В готовой сборке пропусти первую команду и замени `./target/release/meowlights` на `./meowlights`. Для каждого результата выбирай новое имя. FFmpeg нужен только для MP4.
 
+## Как устроен проект
+
+`crates/cli` собирает единственный бинарник `meowlights`. Путь команды `server run`: `crates/cli/src/server.rs` → `crates/server/src/startup.rs` (запуск HTTPS и фоновых задач) → `http.rs` (маршруты и проверка прав). Внутри `server` модуль `managed` применяет изменения конфигурации, а `sessions` управляет сеансами на каждом выходе. С контроллерами общается `twinkly`.
+
+- `protocol` описывает общие запросы и роли. `client` вызывает приватный API по HTTPS. Его используют и `cli`, и `mcp`. Самому MCP не нужны серверный код и драйвер гирлянды.
+- `config` читает, проверяет и правит YAML без сети, превращает плейлисты в переносимые проекты `studio`. В `studio` также живут общий для CLI и MCP рендер и превью.
+- `player` рассчитывает время и смешивает сцены без доступа к устройствам. `core` отвечает за геометрию и исполнение Lua/WASM, `sdk` — за интерфейс для авторов модулей на Rust.
+
 ## Разработка и ограничения
 
-`crates/core` нормализует координаты и запускает оба движка. `crates/studio` рендерит проекты, метрики и превью для `crates/cli` и `crates/mcp`. CLI также экспортирует файлы. [CI](../.github/workflows/ci.yml) запускает тесты на Linux, включая создание MP4. Сначала собери примеры эффектов и переходов [по инструкции](playback.ru.md). Далее понадобятся Python 3.10+ и FFmpeg:
+[CI](../.github/workflows/ci.yml) запускает тесты на Linux, включая создание MP4. Сначала собери примеры эффектов и переходов [по инструкции](playback.ru.md). Далее понадобятся Python 3.10+ и FFmpeg:
 
 ```sh
+python3 scripts/check_architecture.py
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --release

@@ -1,4 +1,5 @@
 use super::*;
+use axum::http::StatusCode as Code;
 use std::{fs, path::Path};
 
 fn settings(dir: &Path) -> Settings {
@@ -34,7 +35,7 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
         Service::open(cfg, Arc::default())
     };
     let service = open()?;
-    let before = service.status(auth::Role::Reader);
+    let before = service.status(Role::Reader);
     let item = &before["approved"][0];
     assert_eq!(item["source"], "local_show");
     assert_eq!(item["revision"], item["score_sha256"]);
@@ -42,8 +43,8 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     assert!(service.library().revisions()?.is_empty());
     assert!(!before.to_string().contains("local.lua"));
     fs::write(&asset, "return function() return 0,0,9,0 end")?;
-    assert_eq!(service.status(auth::Role::Reader), before);
-    let after = open()?.status(auth::Role::Reader);
+    assert_eq!(service.status(Role::Reader), before);
+    let after = open()?.status(Role::Reader);
     for key in ["revision", "wire_sha256"] {
         assert_ne!(item[key], after["approved"][0][key]);
     }
@@ -110,8 +111,8 @@ fn shutdown_rejects_play_even_when_monitor_skipped_busy_output() -> Result<()> {
     let state = tmp.path().join("state");
     auth::init(&state, "127.0.0.1:7491".parse()?)?;
     let invite = tmp.path().join("invite");
-    auth::invite(&state, auth::Role::Operator, &invite)?;
-    let cred: auth::Credential = serde_json::from_slice(&fs::read(invite)?)?;
+    auth::invite(&state, Role::Operator, &invite)?;
+    let cred: meowlights_protocol::Credential = serde_json::from_slice(&fs::read(invite)?)?;
     let bearer = |token: &str| format!("Bearer {}.{token}", cred.id);
     let grant = auth::redeem(&state, &bearer(&cred.token))?;
     let auth = bearer(grant["token"].as_str().unwrap());
@@ -134,7 +135,7 @@ fn shutdown_rejects_play_even_when_monitor_skipped_busy_output() -> Result<()> {
         svc.dispatch(Some("a"), "play", &auth, &serde_json::to_vec(&play)?),
         Err(Code::CONFLICT)
     );
-    assert_eq!(output.status(auth::Role::Operator)["state"], "idle");
+    assert_eq!(output.status(Role::Operator)["state"], "idle");
     svc.close()
 }
 
@@ -163,13 +164,13 @@ fn clocks_only_shared_within_compatible_groups() -> Result<()> {
         outputs[1].deck.sync.as_ref().unwrap()
     ));
     assert!(outputs[2].deck.sync.is_none());
-    let report = svc.status(auth::Role::Reader);
+    let report = svc.status(Role::Reader);
     assert_ne!(
         report["targets"][0]["instance"],
         report["targets"][1]["instance"]
     );
-    assert!(svc.output(None).is_err());
-    assert!(svc.output(Some("unknown")).is_err());
+    assert!(svc.output(None).is_none());
+    assert!(svc.output(Some("unknown")).is_none());
     let text = svc.metrics()?;
     assert_eq!(text.matches("# TYPE meowlights_playing gauge").count(), 1);
     assert_eq!(text.matches("meowlights_playing{target=").count(), 3);
@@ -181,14 +182,16 @@ fn managed_server_has_no_default_device_and_refuses_remote_paths() -> Result<()>
     let tmp = tempfile::tempdir()?;
     let mut svc = Service::open(settings(tmp.path()), Arc::default())?;
     svc.managed = Some(managed::Managed::new(Default::default()));
-    assert!(svc.output(None).is_err());
-    assert_eq!(svc.status(auth::Role::Reader)["targets"], json!([]));
+    assert!(svc.output(None).is_none());
+    assert_eq!(svc.status(Role::Reader)["targets"], json!([]));
     for req in [
         json!({"action":"assign","id":"fir","revision":"x","follow_playlist":false,"path":"not-allowed"}),
         json!({"action":"add","selector":"test","id":"fir","address":"127.0.0.1"}),
         json!({"action":"discover","address":"127.0.0.1"}),
     ] {
-        assert!(super::parse::<crate::devices::Command>(&serde_json::to_vec(&req)?).is_err());
+        assert!(
+            http::parse::<meowlights_protocol::DeviceCommand>(&serde_json::to_vec(&req)?).is_err()
+        );
     }
     svc.close()
 }

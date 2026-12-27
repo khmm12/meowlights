@@ -1,10 +1,10 @@
 use crate::{device::fixture_ports, paths};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::Subcommand;
-use meowlights_connect::{self as connect, Client, Role, Settings};
-use meowlights_studio::{Project, bounded, save};
+use meowlights_protocol::Role;
+use meowlights_server::{self as server, Settings};
 use meowlights_twinkly::discovery::Options;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -110,14 +110,14 @@ fn init_path() -> Result<PathBuf> {
 }
 
 fn config_listen(config: Option<&Path>) -> Result<SocketAddrV4> {
-    config.map_or(Ok(LOOPBACK), connect::config::listen)
+    config.map_or(Ok(LOOPBACK), meowlights_config::listen)
 }
 
 fn default_server(config: Option<&Path>) -> Result<PathBuf> {
     let path = paths::state()?;
     if !path.try_exists()? {
         let listen = config_listen(config)?;
-        connect::init(&init_path()?, listen)?;
+        server::init(&init_path()?, listen)?;
     }
     Ok(path)
 }
@@ -125,8 +125,11 @@ fn default_server(config: Option<&Path>) -> Result<PathBuf> {
 impl Server {
     pub fn run(self) -> Result<Value> {
         match self {
-            Self::Discover => connect::bonjour::discover(),
-            Self::Health { state } => connect::health(&state.map_or_else(paths::state, Ok)?),
+            Self::Discover => server::bonjour::discover(),
+            Self::Health { state } => {
+                let state = state.map_or_else(paths::state, Ok)?;
+                meowlights_client::health(&server::endpoint(&state)?)
+            }
             Self::Init {
                 state,
                 listen,
@@ -136,13 +139,13 @@ impl Server {
                     Some(listen) => listen,
                     None => config_listen(config.as_deref())?,
                 };
-                connect::init(&state.map_or_else(init_path, Ok)?, listen)
+                server::init(&state.map_or_else(init_path, Ok)?, listen)
             }
             Self::Invite { state, role, out } => {
-                connect::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
+                server::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
             }
             Self::Revoke { state, id } => {
-                connect::revoke(&state.map_or_else(paths::state, Ok)?, &id)
+                server::revoke(&state.map_or_else(paths::state, Ok)?, &id)
             }
             Self::Run {
                 state,
@@ -164,7 +167,7 @@ impl Server {
                 fps,
             } => {
                 let stop = super::shutdown_flag()?;
-                connect::run_with_options(
+                server::run_with_options(
                     Settings {
                         state: state.map_or_else(|| default_server(config.as_deref()), Ok)?,
                         metrics_peer,
@@ -178,7 +181,7 @@ impl Server {
                         fps,
                     },
                     stop,
-                    connect::ServerOptions {
+                    server::ServerOptions {
                         config,
                         read_only,
                         advertise,
@@ -191,51 +194,6 @@ impl Server {
                     },
                 )
             }
-        }
-    }
-}
-#[derive(Subcommand)]
-pub enum Remote {
-    /// Read role, current session, output mode and approved revisions
-    Status,
-    /// List immutable revisions on the server
-    List,
-    /// Upload a project to the library without running it
-    Push { file: PathBuf },
-    /// Download a portable project to a new file
-    Pull {
-        revision: String,
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-    /// Start an approved cycle on the exact server instance returned by status
-    Play {
-        revision: String,
-        #[arg(long)]
-        instance: String,
-    },
-    /// Stop a specific playback session
-    Stop { session: String },
-}
-impl Remote {
-    pub fn run(self, profile: &Path, target: Option<&str>) -> Result<Value> {
-        ensure!(
-            target.is_none()
-                || matches!(self, Self::Status | Self::Play { .. } | Self::Stop { .. }),
-            "--target is only valid for status, play and stop"
-        );
-        let c = Client::open(profile)?;
-        match self {
-            Self::Status => c.status(target),
-            Self::List => c.list(),
-            Self::Push { file } => c.push(&Project::parse(&bounded(&file)?)?),
-            Self::Pull { revision, out } => {
-                let project = c.pull(&revision)?;
-                save(&out, &project.canonical()?)?;
-                Ok(json!({"ok":true,"revision":revision,"project":out}))
-            }
-            Self::Play { revision, instance } => c.play(target, &revision, &instance),
-            Self::Stop { session } => c.stop(target, &session),
         }
     }
 }

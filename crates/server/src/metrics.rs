@@ -1,11 +1,9 @@
 //! Fixed metric families. Only validated local rig IDs become labels, never addresses or credentials.
-use super::{Code, ConnectInfo, Service, State, header};
+use super::Service;
 use anyhow::Result;
-use axum::response::{IntoResponse, Response};
 use std::{
     fmt::Write as _,
     io::Write as _,
-    net::SocketAddr,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -14,7 +12,7 @@ struct Sample<'a> {
     output: &'a super::Output,
     label: String,
     status: serde_json::Value,
-    totals: Arc<crate::player::Counters>,
+    totals: Arc<crate::sessions::Counters>,
 }
 impl Service {
     pub(super) fn metrics(&self) -> Result<String> {
@@ -173,40 +171,4 @@ impl Service {
         }
         Ok(())
     }
-}
-
-pub(super) async fn scrape(
-    State(s): State<Arc<Service>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> Result<Response, Code> {
-    let Some(allowed) = s.metrics_peer else {
-        return Err(Code::NOT_FOUND);
-    };
-    if peer.ip() != allowed {
-        return Err(Code::FORBIDDEN);
-    }
-    let permit = s
-        .limit
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-    let text = tokio::task::spawn_blocking(move || {
-        let _guard = permit;
-        s.metrics()
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or(Code::SERVICE_UNAVAILABLE)?;
-    Ok((
-        [
-            (
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        text,
-    )
-        .into_response())
 }

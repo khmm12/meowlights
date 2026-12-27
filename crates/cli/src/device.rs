@@ -3,10 +3,9 @@
 use crate::paths;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use meowlights_connect::{
-    Client,
-    devices::{self, Command},
-};
+use meowlights_client::Client;
+use meowlights_protocol::DeviceCommand as Command;
+use meowlights_server::devices;
 use meowlights_twinkly::discovery::Options;
 use serde_json::Value;
 use std::{net::Ipv4Addr, path::PathBuf};

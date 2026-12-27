@@ -1,0 +1,133 @@
+//! Shared private API contract. No transport, filesystem or device access.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddrV4;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub listen: SocketAddrV4,
+    pub certificate: String,
+}
+pub fn check_private(addr: SocketAddrV4) -> Result<()> {
+    let ip = addr.ip();
+    ensure!(
+        addr.port() != 0
+            && (ip.is_loopback()
+                || ip.is_private()
+                || matches!(ip.octets(), [100, 64..=127, _, _])),
+        "expected a loopback, private or tailnet IPv4 address and fixed port"
+    );
+    Ok(())
+}
+// Used both when loading the manifest and before constructing a client URL.
+pub fn valid_target(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+pub fn valid_digest(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Reader,
+    Author,
+    Operator,
+}
+impl Role {
+    pub fn writes(self) -> bool {
+        self != Self::Reader
+    }
+    pub fn controls(self) -> bool {
+        self == Self::Operator
+    }
+}
+impl std::str::FromStr for Role {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "reader" => Ok(Self::Reader),
+            "author" => Ok(Self::Author),
+            "operator" => Ok(Self::Operator),
+            _ => Err("expected reader, author or operator".into()),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    pub endpoint: Endpoint,
+    pub id: String,
+    pub token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pull {
+    pub revision: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Play {
+    pub revision: String,
+    pub instance: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stop {
+    pub session: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceCommand {
+    Discover {},
+    List {},
+    Add {
+        selector: String,
+        id: String,
+    },
+    Refresh {
+        id: String,
+    },
+    Assign {
+        id: String,
+        revision: String,
+        follow_playlist: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConfigCommand {
+    Get {},
+    Assign {
+        id: String,
+        playlist: String,
+        if_revision: String,
+    },
+    SetSceneTransition {
+        playlist: String,
+        scene_index: usize,
+        transition: Transition,
+        if_revision: String,
+    },
+}
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Transition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feather: Option<f64>,
+}

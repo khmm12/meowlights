@@ -1,6 +1,6 @@
 //! Operator-only requests to the paired server's YAML configuration API.
 use super::Studio;
-use meowlights_connect::config::{Command, Transition};
+use meowlights_protocol::{ConfigCommand as Command, Transition};
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
