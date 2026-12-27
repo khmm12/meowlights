@@ -43,9 +43,21 @@ class WatchController(Controller):
     def read_mode(self, s):
         if s.case == "offline_preflight" and s.maps >= 2:
             return self.reply(503)
-        if s.case == "expired_preflight" and s.maps == 2 and s.sessions == 1:
+        # Reject the last preflight check and the first poll after renewal.
+        if s.case == "expired_preflight" and s.maps == 2 and s.sessions <= 2:
             return self.reply(401)
         mode = s.mode
+        if mode == "rt" and s.frames and s.rt_faults:
+            fault = s.rt_faults.pop(0)
+            if fault == "timeout":
+                # Hold the single-threaded controller past the first GET's deadline.
+                time.sleep(2)
+                self.close_connection = True
+                return
+            if fault == "override":
+                s.mode = "movie"
+                return self.reply(503)
+            return self.reply(fault)
         if mode == "playlist" and s.mode_reads[-1:] == ["off"] and s.faults:
             code = s.faults.pop(0)
             if code == 401:
@@ -69,6 +81,7 @@ class WatchServer(HTTPServer):
         self.errors: list[str] = []
         self.mode_reads: list[str] = []
         self.faults: list[int] = []
+        self.rt_faults: list[int | str] = []
         self.mode, self.position = "playlist", 1
         self.sessions = self.maps = 0
         self.first: bytes | None = None
@@ -413,6 +426,8 @@ def interrupted_power_on(cli, s, cmd):
             quiet(s, seconds=STABLE + 0.75)
             until_idle(cli, "playlist")
             assert not s.maps
+            warning = "session expired" if s.case == "repeat_expiry" else "HTTP 503"
+            assert warning in (cli.root / "server.log").read_text()
             print(f"PASS {s.case} discards the power-on edge")
 
 
@@ -421,10 +436,76 @@ def expired_preflight(cli, s, cmd):
         until_idle(cli, "playlist")
         observe(s, "off")
         observe(s, "playlist")
-        wait_for("reauthentication after interrupted preflight", lambda: s.sessions == 2)
+        wait_for("recovery after rejected renewal", lambda: s.sessions == 3)
+        assert (
+            "waiting for controller: session expired" in (cli.root / "server.log").read_text()
+        )
         quiet(s, seconds=STABLE + 0.25)
         until_idle(cli, "playlist")
     print("PASS preflight session expiry consumes the edge without taking over")
+
+
+def metrics(cli):
+    endpoint = json.loads(cli.profile.read_bytes())["endpoint"]
+    host, port = endpoint["listen"].split(":")
+    assert host == LOOPBACK
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=base64.b64decode(endpoint["certificate"]))
+    conn = http.client.HTTPSConnection(host, int(port), context=ctx, timeout=5)
+    with closing(conn):
+        conn.request("GET", "/metrics")
+        response = conn.getresponse()
+        assert response.status == 200, response.status
+        return response.read().splitlines()
+
+
+def monitor_recovery(cli, s, cmd):
+    with cli.server(*cmd, "--metrics"):
+        [approved] = until_idle(cli, "playlist")["approved"]
+        initial = metrics(cli)
+        s.header = "other-client"
+        wait_for("idle reauthentication", lambda: s.sessions == 2)
+        until_idle(cli, "playlist")
+        observe(s, "off")
+        session = start_playing(
+            cli, s, approved["revision"], changed_at=observe(s, "playlist")
+        )
+        s.header = "other-client"
+        wait_for("new UDP token", lambda: s.frames[-1][0] == 3)
+        for fault in (503, "timeout"):
+            start = len(s.mode_reads)
+            s.rt_faults = [fault]
+            wait_for("injected mode error", lambda: not s.rt_faults)
+            wait_for(
+                "monitor recovery",
+                lambda start=start: len(s.mode_reads) >= start + 3 or len(s.writes) > 2,
+            )
+            assert s.writes == ["led/mode", "led/rt/frame"], s.writes
+            assert cli.remote("status")["session"] == session
+        assert b"meowlights_reauthentications_total 0" in initial
+        assert b"meowlights_reauthentications_total 2" in metrics(cli)
+        assert s.sessions == 3
+        s.rt_faults = ["override"]
+        until_idle(cli, "movie")
+        assert s.writes == ["led/mode", "led/rt/frame"]
+        assert b"meowlights_playback_failures_total 0" in metrics(cli)
+        assert "session expired" not in (cli.root / "server.log").read_text()
+        print("PASS verified renewals, RT timeout and 503 recovery, override during retry")
+
+        observe(s, "off")
+        start_playing(
+            cli,
+            s,
+            approved["revision"],
+            (len(s.writes), len(s.frames)),
+            changed_at=observe(s, "playlist"),
+        )
+        s.rt_faults = [503, 503]
+        until_idle(cli, "playlist")
+        assert not s.rt_faults and s.position == 1
+        assert s.writes[-2:] == ["led/mode", "playlist/current"]
+        assert b"meowlights_playback_failures_total 1" in metrics(cli)
+        print("PASS repeated RT read failure ends playback and restores the fallback")
 
 
 def reject_restore(cli, s, cmd):
@@ -441,17 +522,7 @@ def reject_restore(cli, s, cmd):
             "subsequent playlist polls", lambda: s.mode_reads[reads:].count("playlist") >= 2
         )
         assert status_at(cli, "playlist", "failed"), cli.remote("status")
-        endpoint = json.loads(cli.profile.read_bytes())["endpoint"]
-        host, port = endpoint["listen"].split(":")
-        assert host == LOOPBACK
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.load_verify_locations(cadata=base64.b64decode(endpoint["certificate"]))
-        conn = http.client.HTTPSConnection(host, int(port), context=ctx, timeout=5)
-        with closing(conn):
-            conn.request("GET", "/metrics")
-            response = conn.getresponse()
-            assert response.status == 200, response.status
-            assert b"meowlights_failed 1" in response.read().splitlines()
+        assert b"meowlights_failed 1" in metrics(cli)
         assert s.position == 0 and s.writes.count("playlist/current") == 1
     print("PASS failed restoration stays visible through later polls and shutdown")
 
@@ -474,6 +545,7 @@ def run(exe, root):
         ("repeat_expiry", interrupted_power_on),
         ("unavailable", interrupted_power_on),
         ("remap", remapped_controller),
+        ("monitor_recovery", monitor_recovery),
         ("reject_restore", reject_restore),
         ("expired_preflight", expired_preflight),
     ):

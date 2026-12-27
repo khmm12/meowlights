@@ -91,6 +91,12 @@ impl Controller {
             token: AtomicU64::new(0),
         })
     }
+    /// Count verified replacement logins, never the first login on a connection.
+    pub fn connect_counted<'a>(&'a mut self, reauthentications: &'a AtomicU64) -> Connection<'a> {
+        let mut connection = self.connect();
+        connection.0.reauthentications = Some(reauthentications);
+        connection
+    }
     /// Hand off the same UID's exclusive lease without a gap between followers.
     pub fn rebind(mut self, config: &[u8], map: &Layout) -> Result<Self> {
         let pin = Target::parse(config, map.leds())?;
@@ -225,11 +231,11 @@ impl Connection<'_> {
                     .name("meowlights-monitor".into())
                     .spawn_scoped(inner, || -> Result<()> {
                         while !done.load(Ordering::Acquire) {
-                            thread::park_timeout(Duration::from_millis(500));
+                            thread::park_timeout(Duration::from_millis(150));
                             if done.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Err(e) = control.require("rt") {
+                            if let Err(e) = control.monitor_rt(&done) {
                                 stop.store(true, Ordering::Release);
                                 return Err(e.context("monitor failed"));
                             }

@@ -195,7 +195,8 @@ fn watch(
     totals: &Counters,
     state: &Mutex<State>,
 ) -> Result<()> {
-    let mut connection = controller.connect();
+    let mut connection = controller.connect_counted(&totals.reauthentications);
+    let mut observed = false;
     let mut gate = Gate::default();
     let mut offline = false;
     while !state.lock().unwrap().closed {
@@ -207,9 +208,14 @@ fn watch(
         let mode = match connection.mode() {
             Ok(m) => m,
             Err(e) => {
-                gate.interrupt(e.is::<SessionExpired>());
+                let expired = e.is::<SessionExpired>();
+                // A single invalidated token after a good idle poll is normal.
+                // Still surface a failed renewal or an interrupted rising edge.
+                let rotation = observed && expired && !matches!(gate, Gate::Rising { .. });
+                observed = false;
+                gate.interrupt(expired);
                 state.lock().unwrap().mode = None;
-                if matches!(gate, Gate::Renewing(_)) {
+                if rotation {
                     thread::park_timeout(Duration::from_millis(500));
                     continue;
                 }
@@ -223,10 +229,13 @@ fn watch(
         };
         offline = false;
         if !gate.observe(&mode, Instant::now()) {
+            observed = true;
             state.lock().unwrap().mode = Some(mode);
             thread::park_timeout(Duration::from_millis(500));
             continue;
         }
+        // Preflight can invalidate the session before the next idle poll.
+        observed = false;
         let playback = Playback::new(revision.to_owned())?;
         {
             let mut s = state.lock().unwrap();

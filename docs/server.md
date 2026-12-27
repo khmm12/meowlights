@@ -140,3 +140,5 @@ In another terminal use `./meowlights server health --state lights-data/state` w
 On upgrade, replace the old `metrics: {enabled: true, peer: ...}` mapping with `metrics: true`. The `--metrics-peer` and `--metrics-dir` options are gone. Scrape the server directly and remove the old textfile from node_exporter.
 
 `meowlights_following` indicates automatic playback policy, not an active stream. `meowlights_live` means a device was configured, not that it is connected. `rate(meowlights_frames_total[2m])` counts completed frame callbacks, including simulation, not UDP delivery. Compare with `meowlights_target_fps` during playback and inspect `meowlights_skipped_frames_total` and `meowlights_playback_failures_total`. Counters reset on process restart.
+
+The per-target `meowlights_reauthentications_total` counter counts verified replacement logins during playback and idle monitoring, excluding the first login on each connection. A single token expiry after a successful idle check is normally silent. Failed renewals and expiries during playlist stabilization are logged.

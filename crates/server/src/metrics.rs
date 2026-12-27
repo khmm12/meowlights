@@ -135,6 +135,13 @@ impl Service {
         );
         series!(
             s,
+            "reauthentications_total",
+            "counter",
+            "Verified controller reauthentications, excluding the initial login.",
+            s.totals.reauthentications.load(Relaxed)
+        );
+        series!(
+            s,
             "frames_total",
             "counter",
             "Successful frame pump calls including simulated playback, not UDP acknowledgements.",

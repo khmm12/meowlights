@@ -49,7 +49,9 @@ Run `./meowlights --json show show.json --map tree.json --fps 30` before playbac
 ./target/release/meowlights serve examples/show.json --map tree.json --device device.json --duration 18
 ```
 
-Requires the pinned playlist mode, matching profile, firmware and two matching ordered layout reads. After the first acknowledged HTTP frame, UDP v3 carries the stream. A separate monitor checks mode every 500 ms. A manual mode change ends playback. On Ctrl+C or normal stop, the player attempts to restore the previous playlist entry if still in RT. It cannot restore exact track time, detect another RT sender, guarantee UDP delivery or recover from a crash or network loss. An unacknowledged mode change requires manual verification. Tested on a loopback emulator; not yet verified on physical controllers. Streaming does not save movies.
+Requires the pinned playlist mode, matching profile, firmware and two matching ordered layout reads. After the first acknowledged HTTP frame, UDP v3 carries the stream.
+
+During RT playback, the monitor waits 150 ms between mode checks. Each mode GET has a 1.1 s timeout. On a connection failure, timeout or HTTP 408, 502, 503 or 504, the monitor retries once after 100 ms while streaming continues. A second failure ends playback. A confirmed manual mode change stops the stream immediately without restoring the playlist. Writes are never retried. On Ctrl+C or normal stop, the player attempts to restore the previous playlist entry if still in RT. It cannot restore exact track time, detect another RT sender, guarantee UDP delivery or recover from a crash or network loss. An unacknowledged mode change requires manual verification. Tested on a loopback emulator; not yet verified on physical controllers. Streaming does not save movies.
 
 ## Bring your own map
 

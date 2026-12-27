@@ -15,6 +15,8 @@ pub(crate) struct Control<'a> {
     http: Http,
     header: String,
     refresh_on_expiry: bool,
+    authenticated_once: bool,
+    pub(super) reauthentications: Option<&'a AtomicU64>,
     pub(super) token: &'a AtomicU64,
 }
 #[derive(Debug)]
@@ -25,6 +27,22 @@ impl std::fmt::Display for Expired {
     }
 }
 impl std::error::Error for Expired {}
+// Keep transport errors distinguishable without exposing URLs, headers or bodies.
+#[derive(Debug)]
+struct Transient(String);
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+fn sanitized(err: ureq::Error, message: String) -> anyhow::Error {
+    match err {
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => {
+            anyhow::Error::msg(Transient(message))
+        }
+        _ => anyhow::Error::msg(message),
+    }
+}
 pub(super) struct Http {
     base: String,
     agent: ureq::Agent,
@@ -44,6 +62,15 @@ impl Http {
         }
     }
     pub(super) fn request(&self, path: &str, body: Option<&[u8]>, token: &str) -> Result<Value> {
+        self.exchange(path, body, token, None)
+    }
+    fn exchange(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        token: &str,
+        read_timeout: Option<Duration>,
+    ) -> Result<Value> {
         let url = format!("{}{path}", self.base);
         let result = if let Some(bytes) = body {
             let mut req = self.agent.post(&url).header(
@@ -66,14 +93,24 @@ impl Http {
             req.send(bytes)
         } else {
             let mut req = self.agent.get(&url);
+            if let Some(timeout) = read_timeout {
+                req = req.config().timeout_global(Some(timeout)).build();
+            }
             if !token.is_empty() {
                 req = req.header("X-Auth-Token", token);
             }
             req.call()
         };
-        let mut r = result.map_err(|_| anyhow::anyhow!("{path}: control request failed"))?;
+        let mut r =
+            result.map_err(|err| sanitized(err, format!("{path}: control request failed")))?;
         if r.status() == 401 {
             return Err(Expired.into());
+        }
+        if matches!(r.status().as_u16(), 408 | 502..=504) {
+            return Err(anyhow::Error::msg(Transient(format!(
+                "{path}: HTTP {}",
+                r.status()
+            ))));
         }
         ensure!(r.status() == 200, "{path}: HTTP {}", r.status());
         let limit = if path == "gestalt" { 64 << 10 } else { 4 << 20 };
@@ -82,7 +119,7 @@ impl Http {
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|_| anyhow::anyhow!("{path}: could not read control response"))?;
+            .map_err(|err| sanitized(err, format!("{path}: could not read control response")))?;
         let v: Value = serde_json::from_slice(&bytes).context("invalid controller JSON")?;
         ensure!(
             v.is_object() && ((body.is_none() && v.get("code").is_none()) || v["code"] == 1000),
@@ -102,6 +139,8 @@ impl<'a> Control<'a> {
             target,
             header: String::new(),
             refresh_on_expiry: true,
+            authenticated_once: false,
+            reauthentications: None,
             token,
         }
     }
@@ -127,6 +166,12 @@ impl<'a> Control<'a> {
         let confirm = json!({"challenge-response":reply});
         self.http
             .request("verify", Some(confirm.to_string().as_bytes()), header)?;
+        if self.authenticated_once
+            && let Some(counter) = self.reauthentications
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.authenticated_once = true;
         self.header = header.to_owned();
         self.token
             .store(u64::from_ne_bytes(token), Ordering::Release);
@@ -140,7 +185,10 @@ impl<'a> Control<'a> {
         self.http.request(path, None, &self.header)
     }
     pub fn get(&mut self, path: &str) -> Result<Value> {
-        match self.get_once(path) {
+        self.read_with_refresh(|c| c.get_once(path))
+    }
+    fn read_with_refresh<T>(&mut self, mut read: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+        match read(self) {
             Err(e) if e.is::<Expired>() => {
                 self.header.clear();
                 if !self.refresh_on_expiry {
@@ -148,10 +196,37 @@ impl<'a> Control<'a> {
                 }
                 self.identity()?;
                 self.login()?;
-                self.get_once(path)
+                read(self)
             }
             r => r,
         }
+    }
+    // Only the active RT monitor tolerates a missed GET. Share one retry across
+    // both sides of a token rotation; never repeat login, writes or preflight.
+    pub fn monitor_rt(&mut self, done: &AtomicBool) -> Result<()> {
+        let mut retried = false;
+        self.read_with_refresh(|c| {
+            let poll = || {
+                c.http.exchange(
+                    "led/mode",
+                    None,
+                    &c.header,
+                    Some(Duration::from_millis(1100)),
+                )
+            };
+            let response = match poll() {
+                Err(err) if !retried && err.is::<Transient>() => {
+                    retried = true;
+                    std::thread::park_timeout(Duration::from_millis(100));
+                    if done.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    poll()
+                }
+                result => result,
+            }?;
+            require_mode(parse_mode(&response)?, "rt")
+        })
     }
     pub fn identity(&self) -> Result<()> {
         self.gestalt().map(|_| ())
@@ -184,11 +259,7 @@ impl<'a> Control<'a> {
         parse_mode(&self.get("led/mode")?)
     }
     pub fn require(&mut self, expected: &str) -> Result<()> {
-        let mode = self.mode()?;
-        if mode != expected {
-            return Err(Yield::Override(mode).into());
-        }
-        Ok(())
+        require_mode(self.mode()?, expected)
     }
     pub fn set(&self, mode: &str) -> Result<()> {
         self.write("led/mode", json!({"mode":mode}).to_string().as_bytes())?;
@@ -281,6 +352,13 @@ impl<'a> Control<'a> {
         }
         self.require("playlist")
     }
+}
+
+fn require_mode(mode: String, expected: &str) -> Result<()> {
+    if mode != expected {
+        return Err(Yield::Override(mode).into());
+    }
+    Ok(())
 }
 
 fn parse_mode(response: &Value) -> Result<String> {

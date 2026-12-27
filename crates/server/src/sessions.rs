@@ -25,6 +25,7 @@ pub(crate) struct Counters {
     pub skipped: AtomicU64,
     pub sessions: AtomicU64,
     pub failures: AtomicU64,
+    pub reauthentications: AtomicU64,
 }
 
 pub(crate) struct Deck {
@@ -101,7 +102,9 @@ impl Playback {
         if let Some(controller) = controller {
             stream(controller)
         } else if let Some(config) = &deck.device {
-            stream(&mut Controller::acquire(config, map)?.connect())
+            stream(
+                &mut Controller::acquire(config, map)?.connect_counted(&totals.reauthentications),
+            )
         } else {
             pump(None)
         }
