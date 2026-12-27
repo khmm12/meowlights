@@ -7,7 +7,8 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   quality:
     runs-on: ubuntu-latest
@@ -16,13 +17,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Toolchain
+      - name: Format and lint
         run: |
           rustup default stable
           rustup component add rustfmt clippy
           python3 -m pip install ruff==0.14.10
-      - name: Format and lint
-        run: |
           cargo fmt --all --check
           rustfmt --edition 2024 --check effects/*.rs transitions/*.rs crates/cli/templates/*.rs
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -31,6 +30,7 @@ jobs:
           python3 scripts/check_docs.py
       - name: Lint GitHub Actions
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -42,183 +42,72 @@ jobs:
         run: |
           rustup default stable
           cargo test --locked --workspace --release
-      - name: Build CLI
-        run: cargo build --locked --release
-      - name: Exercise Lua without an external interpreter
-        run: ./target/release/meowlights --json export effects/fireflies.lua -o fireflies
-      - name: Exercise WASM toolchain and MP4 encoding
-        run: |
-          rustup target add wasm32-unknown-unknown
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          for name in solstice tide ribbons; do
-            target/release/meowlights build "effects/$name.rs" -o "effects/$name.wasm"
-          done
-          for name in helix split cascade; do
-            target/release/meowlights build --transition "transitions/$name.rs" -o "transitions/$name.wasm"
-          done
-          python3 tests/smoke.py target/release/meowlights
-          python3 tests/show.py target/release/meowlights
-          python3 tests/player.py target/release/meowlights
-          python3 tests/follow.py target/release/meowlights
-          python3 tests/rig.py target/release/meowlights
-          python3 tests/library.py target/release/meowlights
-      - name: End-to-end Agent Kit (official Python MCP client)
-        run: |
-          python3 -m venv "$RUNNER_TEMP/agent-test"
-          "$RUNNER_TEMP/agent-test/bin/python" -m pip install mcp==2.0.0
-          "$RUNNER_TEMP/agent-test/bin/python" tests/agent.py target/release/meowlights
-          "$RUNNER_TEMP/agent-test/bin/python" tests/connected.py target/release/meowlights
-          "$RUNNER_TEMP/agent-test/bin/python" tests/rig_mcp.py target/release/meowlights
-          python3 tests/discovery.py target/release/meowlights
-          "$RUNNER_TEMP/agent-test/bin/python" tests/discovery_mcp.py target/release/meowlights
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: bin-x86_64-unknown-linux-gnu
-          path: target/release/meowlights
-          if-no-files-found: error
-          retention-days: 1
-  cross:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-gnu]
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Cross compiler
-        run: |
-          rustup default stable
-          rustup target add "$TARGET"
-          if [[ $TARGET == *windows* ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
-          else
-            python3 -m venv "$RUNNER_TEMP/cross"
-            source "$RUNNER_TEMP/cross/bin/activate"
-            python -m pip install cargo-zigbuild==0.25.1 ziglang==0.14.1
-            ln -s "$(python -c 'import ziglang; print(ziglang.__path__[0])')/zig" "$VIRTUAL_ENV/bin/zig"
-            echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
-          fi
-      - name: Build from Linux
-        run: |
-          case "$TARGET" in
-            *windows*) cargo build --locked --release --target "$TARGET" ;;
-            *linux*) cargo zigbuild --locked --release --target "$TARGET.2.28" ;;
-            *darwin) bash scripts/darwin.sh "$TARGET" ;;
-            *) exit 1 ;;
-          esac
-          mkdir bin
-          if [[ $TARGET == *windows* ]]; then
-            cp "target/$TARGET/release/meowlights.exe" bin/
-          else
-            cp "target/$TARGET/release/meowlights" bin/
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: bin-${{ matrix.target }}
-          path: bin/
-          if-no-files-found: error
-          retention-days: 1
+
   kits:
-    needs: [test, cross]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: bin-*
-          path: binaries
-      - name: Verify and package all five binaries
+      - name: Cross compilers, QEMU, FFmpeg and MCP client
         run: |
           rustup default stable
           rustup target add wasm32-unknown-unknown
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user libc6-arm64-cross libgcc-s1-arm64-cross
-          for dir in binaries/bin-*; do
-            triple=${dir#binaries/bin-}
-            output=target/$triple/release
-            if [[ $triple == x86_64-unknown-linux-gnu ]]; then output=target/release; fi
-            install -d "$output"
-            install -m755 "$dir"/meowlights* "$output/"
-          done
-          python3 tests/package.py
-          python3 scripts/package.py --all-targets
-      - name: Build and verify Linux server image
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 qemu-user libc6-arm64-cross libgcc-s1-arm64-cross ffmpeg
+          python3 -m venv "$RUNNER_TEMP/tools"
+          source "$RUNNER_TEMP/tools/bin/activate"
+          python -m pip install cargo-zigbuild==0.25.1 ziglang==0.14.1 mcp==2.0.0
+          ln -sf "$(python -c 'import ziglang; print(ziglang.__path__[0])')/zig" "$VIRTUAL_ENV/bin/zig"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          version=$(python3 scripts/package.py --version)
+          echo "KIT_VERSION=$version" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.7
+          args: release --snapshot --clean --timeout 45m
+      - name: Verify all kits and run integration tests from the Linux archive
         run: |
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t meowlights:ci .
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+          python3 tests/package.py
+          kit="meowlights-$KIT_VERSION-linux-x86_64"
+          tar xzf "dist/$kit.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$kit"
+          ./meowlights --json export effects/fireflies.lua -o fireflies
+          for suite in smoke show player follow rig library discovery agent connected rig_mcp discovery_mcp; do
+            python3 "$GITHUB_WORKSPACE/tests/$suite.py" "$PWD/meowlights"
+          done
+      - name: Test and save the exact server image for release
+        run: |
+          docker tag meowlights:ci-amd64 meowlights:ci
           docker run --rm --network none --read-only --cap-drop ALL meowlights:ci --version
           docker run --rm --network none --read-only --cap-drop ALL meowlights:ci project examples/winter.meow.json
           if [[ $GITHUB_REF == refs/tags/v* ]]; then
-            docker save meowlights:ci | gzip -1 > "dist/meowlights-${GITHUB_REF_NAME#v}-docker-linux-x86_64.tar.gz"
+            cd dist
+            archive="meowlights-$KIT_VERSION-docker-linux-x86_64.tar.gz"
+            docker save meowlights:ci | gzip -1 > "$archive"
+            sha256sum "$archive" >> SHA256SUMS
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kits
-          path: dist/*
+          path: |
+            dist/meowlights-*.tar.gz
+            dist/meowlights-*.zip
+            dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [quality, kits]
-    concurrency:
-      group: publish-meowlights
-      cancel-in-progress: false
+    needs: [quality, test, kits]
     permissions:
       contents: write
       packages: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: kits
-          path: dist
-      - name: Publish only a tested version tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF_NAME == "v$version" ]]
-          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name' > "$RUNNER_TEMP/tags"
-          python3 - "$version" "$RUNNER_TEMP/tags" <<'PY'
-          import re, sys
-          def key(tag):
-              return tuple(map(int, tag.removeprefix("v").split(".")))
-          for tag in open(sys.argv[2]):
-              tag = tag.strip()
-              if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and key(tag) >= key(sys.argv[1]):
-                  sys.exit(f"Refusing duplicate or older release: {tag} already exists")
-          PY
-          cd dist
-          files=(meowlights-"$version"-{linux-x86_64,linux-arm64,macos-x86_64,macos-arm64,docker-linux-x86_64}.tar.gz "meowlights-$version-windows-x86_64.zip")
-          printf '%s\n' "${files[@]}" | sort | diff -u - <(printf '%s\n' meowlights-* | sort)
-          for file in "${files[@]}"; do
-            test -s "$file"
-          done
-          sha256sum meowlights-* > SHA256SUMS
-          docker load -i "meowlights-$version-docker-linux-x86_64.tar.gz"
-          test "$(docker run --rm --network none meowlights:ci --version)" = "meowlights $version"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "MeowLights $version" --generate-notes SHA256SUMS meowlights-*
-          docker tag meowlights:ci "$image:$version"
-          docker push "$image:$version"
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
-          docker tag meowlights:ci "$image:latest"
-          docker push "$image:latest"
-          gh release download "$GITHUB_REF_NAME" -D "$RUNNER_TEMP/download"
-          (cd "$RUNNER_TEMP/download" && sha256sum -c "$GITHUB_WORKSPACE/dist/SHA256SUMS")
-          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/assets"
-          printf '%s\n' SHA256SUMS meowlights-* | sort | diff -u - "$RUNNER_TEMP/assets"
+    uses: ./.github/workflows/release.yml

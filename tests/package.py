@@ -1,11 +1,27 @@
-"""Catch swapped or malformed binaries before publishing a foreign kit."""
+"""Verify GoReleaser kits against the exact Cargo outputs and staged files."""
 
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from package import TARGETS, binary, check_binary  # noqa: E402
+from package import (  # noqa: E402
+    ARM,
+    LINUX,
+    ROOT,
+    TARGETS,
+    VERSION,
+    check_binary,
+    executable,
+    smoke,
+)
+
+
+def files(root):
+    return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
 
 
 class BinaryTests(unittest.TestCase):
@@ -15,16 +31,38 @@ class BinaryTests(unittest.TestCase):
                 with self.subTest(target=target), self.assertRaises(ValueError):
                     check_binary(data, target)
 
-    def test_real_binaries(self):
-        for target in TARGETS:
-            data = binary(target).read_bytes()
-            check_binary(data, target)
-            if "linux" in target:
-                with self.assertRaises(ValueError):
-                    check_binary(data[:24] + bytes(8) + data[32:], target)
-            for other in TARGETS.keys() - {target}:
-                with self.subTest(target=target, wrong=other), self.assertRaises(ValueError):
-                    check_binary(data, other)
+    def test_kits(self):
+        shared = ROOT / "dist/kit"
+        assets = files(shared)
+        self.assertIn(Path("LICENSE"), assets)
+        for target, label in TARGETS.items():
+            name = f"meowlights-{VERSION}-{label}"
+            ext = ".zip" if "windows" in target else ".tar.gz"
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                shutil.unpack_archive(ROOT / "dist" / (name + ext), tmp)
+                folder = Path(tmp) / name
+                exe = folder / executable(target)
+                self.assertEqual(files(folder), assets | {Path(exe.name)})
+                for path in assets:
+                    self.assertEqual(
+                        (shared / path).read_bytes(), (folder / path).read_bytes(), path
+                    )
+                data = exe.read_bytes()
+                self.assertEqual(
+                    data, (ROOT / "target" / target / "release" / exe.name).read_bytes()
+                )
+                check_binary(data, target)
+                if "linux" in target:
+                    with self.assertRaises(ValueError):
+                        check_binary(data[:24] + bytes(8) + data[32:], target)
+                for other in TARGETS.keys() - {target}:
+                    with self.assertRaises(ValueError):
+                        check_binary(data, other)
+                if target == LINUX:
+                    smoke(folder, [exe])
+                elif target == ARM:
+                    root = os.getenv("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+                    smoke(folder, ["qemu-aarch64", "-L", root, exe])
 
 
 if __name__ == "__main__":

@@ -65,13 +65,6 @@ def executable(target):
     return "meowlights.exe" if "windows" in target else "meowlights"
 
 
-def binary(target):
-    out = ROOT / "target"
-    if target != host_target():
-        out /= target
-    return out / "release" / executable(target)
-
-
 def assets(stage, host):
     tracked = (
         sp.check_output(
@@ -90,6 +83,7 @@ def assets(stage, host):
                 "transitions",
                 "crates/sdk/src/lib.rs",
                 ".github/workflows",
+                ".goreleaser.yaml",
             ],
             cwd=ROOT,
         )
@@ -124,15 +118,15 @@ def smoke(folder, command):
         sp.run([*command, "--json", *args], cwd=folder, check=True, timeout=90)
 
 
-def package(tmp, shared, target, qemu_root):
+def local_kit(tmp):
+    target = host_target()
     name = f"meowlights-{VERSION}-{TARGETS[target]}"
     stage = tmp / name
-    shutil.copytree(shared, stage)
     exe = executable(target)
-    source = binary(target)
+    source = ROOT / "target/release" / exe
     check_binary(source.read_bytes(), target)
-    shutil.copyfile(source, stage / exe)
-    (stage / exe).chmod(0o755)
+    assets(stage, source)
+    shutil.copy(source, stage / exe)
     archive = shutil.make_archive(
         str(ROOT / "dist" / name), "zip" if exe.endswith(".exe") else "gztar", tmp, name
     )
@@ -141,29 +135,22 @@ def package(tmp, shared, target, qemu_root):
     folder = fresh / name
     if (folder / exe).read_bytes() != source.read_bytes():
         raise ValueError("archive mismatch")
-    if target == host_target():
-        smoke(folder, [folder / exe])
-    elif target == ARM:
-        smoke(folder, ["qemu-aarch64", "-L", qemu_root, folder / exe])
+    smoke(folder, [folder / exe])
     print(archive)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--all-targets", action="store_true", help="assemble the five Linux-built kits"
-    )
-    parser.add_argument("--qemu-root", default="/usr/aarch64-linux-gnu")
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--stage-assets", type=Path, metavar="HOST_BINARY")
     args = parser.parse_args()
-    host = host_target()
-    if args.all_targets and host != LINUX:
-        parser.error("release packaging requires Linux x86_64")
+    if args.stage_assets:
+        stage = ROOT / "dist/kit"
+        stage.mkdir()
+        assets(stage, args.stage_assets.resolve())
+        return
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp).resolve()
-        shared = tmp / "assets"
-        assets(shared, binary(host))
-        for target in TARGETS if args.all_targets else [host]:
-            package(tmp, shared, target, args.qemu_root)
+        local_kit(Path(tmp).resolve())
 
 
 if __name__ == "__main__":

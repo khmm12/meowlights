@@ -3,7 +3,8 @@ FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1
 LABEL org.opencontainers.image.source="https://github.com/khmm12/meowlights" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app
-COPY target/release/meowlights /usr/local/bin/meowlights
+ARG BINARY_DIR=target/release
+COPY ${BINARY_DIR}/meowlights /usr/local/bin/meowlights
 COPY LICENSE NOTICE.md ./
 COPY examples/winter.meow.json examples/winter.meow.json
 USER 10001:10001

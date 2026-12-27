@@ -37,16 +37,15 @@ Single-effect commands: Defaults: 10 s, 30 fps, seed 42. `--seconds` and `--fps`
 For a local kit, install `wasm32-unknown-unknown`, run `cargo build --locked --release` and `python3 scripts/package.py`. To build the full matrix on Linux x86_64 follow the pinned [CI setup](../.github/workflows/ci.yml): Cargo Zigbuild and Zig for macOS and Linux ARM64, Rust’s bundled LLVM linker for the final Mach-O step, MinGW-w64 for Windows, QEMU user mode with an ARM64 glibc sysroot for running the Pi kit. Use a clean checkout and the default Cargo output directory.
 
 ```sh
-rustup target add wasm32-unknown-unknown aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
-cargo build --locked --release
-cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28
-bash scripts/darwin.sh aarch64-apple-darwin
-bash scripts/darwin.sh x86_64-apple-darwin
-cargo build --locked --release --target x86_64-pc-windows-gnu
+rustup target add wasm32-unknown-unknown
+export KIT_VERSION=$(python3 scripts/package.py --version)
+goreleaser release --snapshot --clean --skip=docker
+(cd dist && sha256sum -c SHA256SUMS)
 python3 tests/package.py
-python3 scripts/package.py --all-targets
 ```
 
-The host compiles the WASM examples once. Packaging checks executable format and architecture for every archive, and runs both Linux kits after unpacking. The ARM64 build targets 64-bit Linux with glibc 2.28+, not 32-bit Raspberry Pi OS. The Docker server image remains Linux x86_64 (`docker build -t meowlights .`).
+[GoReleaser](../.goreleaser.yaml) v2.20.7 cleans `dist/`, builds the WASM examples once and packages the five Rust binaries. The tests compare the unpacked files with the build outputs and run both Linux kits. ARM64 requires 64-bit Linux with glibc 2.28+, not 32-bit Raspberry Pi OS.
+
+With Docker and Buildx, omit `--skip=docker` to load `meowlights:ci-amd64` locally without pushing. The image uses the same Linux x86_64 binary. On version tags the [publish workflow](../.github/workflows/release.yml) loads the tested image from the artifact instead of rebuilding it.
 
 Push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Publication requires all five binaries, tests on Linux, image smoke checks and lint. The release includes SHA256SUMS. [Native checks](../.github/workflows/native.yml) run separately after successful main and version-tag CI: Windows and macOS runners exercise the actual matching kit and run workspace tests. These checks do not gate publication. A successful cross-build does not certify native execution. Mac builds are not notarized.
