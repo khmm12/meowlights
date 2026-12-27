@@ -48,19 +48,3 @@ archives:
       - .goreleaser.yaml
 checksum:
   name_template: SHA256SUMS
-
-# Snapshot mode loads meowlights:ci-amd64 into Docker without pushing it.
-dockers_v2:
-  - ids: [host]
-    disable: '{{ not .IsSnapshot }}'
-    images: [meowlights]
-    tags: [ci]
-    platforms: [linux/amd64]
-    extra_files: [LICENSE, NOTICE.md, examples/winter.meow.json]
-    build_args:
-      BINARY_DIR: linux/amd64
-    labels:
-      org.opencontainers.image.revision: '{{ .FullCommit }}'
-      org.opencontainers.image.version: '{{ .Version }}'
-    sbom: false
-    flags: [--provenance=false]

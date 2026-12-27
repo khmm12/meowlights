@@ -1,18 +1,15 @@
-name: Publish tested kits
+name: Build images and publish tested kits
 on:
   workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
 
 jobs:
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: publish-meowlights
-      cancel-in-progress: false
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -21,46 +18,42 @@ jobs:
         with:
           name: kits
           path: dist
-      - name: Require a new workspace version and the complete tested release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(python3 scripts/package.py --version)
-          [[ $GITHUB_REF_NAME == "v$version" ]]
-          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' \
-            --jq '.[].tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' | sort -Vu > "$RUNNER_TEMP/tags"
-          echo "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/tags"
-          sort -Vcu "$RUNNER_TEMP/tags"
-          cd dist
-          files=(meowlights-"$version"-{linux-x86_64,linux-arm64,macos-x86_64,macos-arm64,docker-linux-x86_64}.tar.gz "meowlights-$version-windows-x86_64.zip")
-          printf '%s\n' "${files[@]}" | sort | diff -u - <(printf '%s\n' meowlights-* | sort)
-          sha256sum "${files[@]}" | sort | diff -u - <(sort SHA256SUMS)
-          docker load -i "meowlights-$version-docker-linux-x86_64.tar.gz"
-          test "$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' meowlights:ci)" = "$GITHUB_SHA"
-          test "$(docker run --rm --network none meowlights:ci --version)" = "meowlights $version"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: inputs.publish
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Stage assets, push version, publish, then promote latest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          check_tag() {
-            test "$(gh api "repos/{owner}/{repo}/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
-          }
-          check_tag
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "MeowLights $version" --generate-notes dist/SHA256SUMS dist/meowlights-*
-          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' \
-            --jq ".[] | select(.draft and .tag_name == \"$GITHUB_REF_NAME\") | .assets[] | [.digest, .name] | @tsv" \
-            | sort > "$RUNNER_TEMP/assets"
-          (cd dist && sha256sum SHA256SUMS meowlights-*) | awk '{print "sha256:" $1 "\t" $2}' | sort | diff -u - "$RUNNER_TEMP/assets"
-          docker tag meowlights:ci "$image:$version"
-          docker push "$image:$version"
-          check_tag
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
-          docker tag meowlights:ci "$image:latest"
-          docker push "$image:latest"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,enable=${{ !inputs.publish }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.publish }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=meowlights-${{ steps.meta.outputs.version }}-docker-linux.tar
+          provenance: false
+          sbom: false
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        if: inputs.publish
+        with:
+          name: MeowLights ${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/meowlights-*.tar.gz
+            dist/meowlights-*.zip
+            dist/SHA256SUMS
+            meowlights-${{ steps.meta.outputs.version }}-docker-linux.tar

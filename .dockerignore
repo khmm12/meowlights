@@ -2,11 +2,9 @@
 !Dockerfile
 !LICENSE
 !NOTICE.md
-!target/
-target/*
-!target/release/
-target/release/*
-!target/release/meowlights
+!dist/
+dist/*
+!dist/meowlights-*-linux-*.tar.gz
 !examples/
 examples/*
 !examples/winter.meow.json

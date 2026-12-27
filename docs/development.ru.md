@@ -49,13 +49,13 @@ uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/m
 ```sh
 rustup target add wasm32-unknown-unknown
 export KIT_VERSION=$(python3 scripts/package.py --version)
-goreleaser release --snapshot --clean --skip=docker
+goreleaser release --snapshot --clean
 (cd dist && sha256sum -c SHA256SUMS)
 python3 tests/package.py
 ```
 
 [GoReleaser](../.goreleaser.yaml) v2.20.7 очищает `dist/`, один раз собирает примеры WASM и упаковывает пять бинарников Rust. Тесты сверяют содержимое архивов с результатами сборки и запускают обе Linux-версии. ARM64 рассчитан на 64-битный Linux с glibc 2.28+, не на 32-битную Raspberry Pi OS.
 
-Если установлены Docker и Buildx, убери `--skip=docker`, чтобы получить локальный образ `meowlights:ci-amd64` без публикации. В нём тот же бинарник для Linux x86_64. На тегах версий [задача публикации](../.github/workflows/release.yml) загружает проверенный образ из артефакта без пересборки.
+[Buildx](../.github/workflows/release.yml) берёт бинарники из проверенных Linux-архивов и запускает «Зиму» на AMD64 и ARM64. Только тег версии публикует образ в GHCR и файлы на GitHub. `SHA256SUMS` покрывает пять комплектов, а SHA-256 архива OCI указан на странице релиза.
 
-На коммит с зелёным CI поставь и отправь тег `vX.Y.Z` с версией workspace. Для публикации нужны все пять бинарников, тесты на Linux, проверка образа и линтеры. В релизе есть SHA256SUMS. [Нативные проверки](../.github/workflows/native.yml) идут отдельно после успешного CI на main и тегах версий: Windows и macOS запускают подходящий архив и тесты workspace. Они не блокируют публикацию. Успешная кросс-компиляция не гарантирует запуск на целевой ОС. Сборки для Mac без нотарификации Apple.
+На коммит с зелёным CI поставь и отправь тег `vX.Y.Z` с версией workspace. Для публикации нужны все пять бинарников, тесты на Linux, проверка образа и линтеры. [Нативные проверки](../.github/workflows/native.yml) идут отдельно после успешного CI на main и тегах версий: Windows и macOS запускают подходящий архив и тесты workspace. Они не блокируют публикацию. Успешная кросс-компиляция не гарантирует запуск на целевой ОС. Сборки для Mac без нотарификации Apple.

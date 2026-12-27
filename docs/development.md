@@ -49,13 +49,13 @@ For a local kit, install `wasm32-unknown-unknown`, run `cargo build --locked --r
 ```sh
 rustup target add wasm32-unknown-unknown
 export KIT_VERSION=$(python3 scripts/package.py --version)
-goreleaser release --snapshot --clean --skip=docker
+goreleaser release --snapshot --clean
 (cd dist && sha256sum -c SHA256SUMS)
 python3 tests/package.py
 ```
 
 [GoReleaser](../.goreleaser.yaml) v2.20.7 cleans `dist/`, builds the WASM examples once and packages the five Rust binaries. The tests compare the unpacked files with the build outputs and run both Linux kits. ARM64 requires 64-bit Linux with glibc 2.28+, not 32-bit Raspberry Pi OS.
 
-With Docker and Buildx, omit `--skip=docker` to load `meowlights:ci-amd64` locally without pushing. The image uses the same Linux x86_64 binary. On version tags the [publish workflow](../.github/workflows/release.yml) loads the tested image from the artifact instead of rebuilding it.
+[Buildx](../.github/workflows/release.yml) uses the tested Linux kits and checks Winter on AMD64 and ARM64. Only a version tag publishes to GHCR and GitHub Releases. `SHA256SUMS` covers the five kits; GitHub lists the OCI archive’s SHA-256 on the release page.
 
-Push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Publication requires all five binaries, tests on Linux, image smoke checks and lint. The release includes SHA256SUMS. [Native checks](../.github/workflows/native.yml) run separately after successful main and version-tag CI: Windows and macOS runners exercise the actual matching kit and run workspace tests. These checks do not gate publication. A successful cross-build does not certify native execution. Mac builds are not notarized.
+Push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Publication requires all five binaries, tests on Linux, image smoke checks and lint. [Native checks](../.github/workflows/native.yml) run separately after successful main and version-tag CI: Windows and macOS runners exercise the actual matching kit and run workspace tests. These checks do not gate publication. A successful cross-build does not certify native execution. Mac builds are not notarized.

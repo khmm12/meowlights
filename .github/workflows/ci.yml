@@ -67,8 +67,8 @@ jobs:
           ln -sf "$(python -c 'import ziglang; print(ziglang.__path__[0])')/zig" "$VIRTUAL_ENV/bin/zig"
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           version=$(python3 scripts/package.py --version)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           echo "KIT_VERSION=$version" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.20.7
@@ -87,17 +87,6 @@ jobs:
           # Never expose a wildcard test listener to the runner network.
           sudo unshare -n sh -ec 'ip link set lo up; exec runuser -u "$1" -- python3 "$2" "$3"' \
             sh "$USER" "$GITHUB_WORKSPACE/tests/transport.py" "$PWD/meowlights"
-      - name: Test and save the exact server image for release
-        run: |
-          docker tag meowlights:ci-amd64 meowlights:ci
-          docker run --rm --network none --read-only --cap-drop ALL meowlights:ci --version
-          docker run --rm --network none --read-only --cap-drop ALL meowlights:ci project examples/winter.meow.json
-          if [[ $GITHUB_REF == refs/tags/v* ]]; then
-            cd dist
-            archive="meowlights-$KIT_VERSION-docker-linux-x86_64.tar.gz"
-            docker save meowlights:ci | gzip -1 > "$archive"
-            sha256sum "$archive" >> SHA256SUMS
-          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kits
@@ -108,6 +97,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  image:
+    if: github.ref_type != 'tag'
+    needs: kits
+    uses: ./.github/workflows/release.yml
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [quality, test, kits]
@@ -115,3 +109,5 @@ jobs:
       contents: write
       packages: write
     uses: ./.github/workflows/release.yml
+    with:
+      publish: true

@@ -116,9 +116,9 @@ The first two commands below work with any role. The last two require an **opera
 - **Real lights:** a `device` pin path requires the actual saved map and approval. Never reuse a controller or its endpoints. `follow_playlist: true` enables the policy above for that output alone. Check `live`, not `target.simulated`: a supplied map does not enable hardware.
 - Roles cover **all** outputs. The library is shared; approvals, sessions and instance IDs are not. In one connected MCP process call `list_targets`, then pass `target` for layout, rendering and control. `player_status` without a target lists all players. Prometheus adds a `target` label to player metrics; library size and snapshot time remain global.
 
-## Docker · Linux x86_64
+## Docker · Linux x86_64 / ARM64
 
-The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. This example uses host networking to avoid port publishing and binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. If registry access is unavailable, load the release’s `docker-linux-x86_64.tar.gz` with `docker load -i FILE` and use `image=meowlights:ci` instead.
+The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. This example uses host networking to avoid port publishing and binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. For offline use download `meowlights-<version>-docker-linux.tar` from the release. Load this dual-platform OCI archive with `docker load -i FILE` using Docker’s containerd image store.
 
 ```sh
 image=ghcr.io/khmm12/meowlights:0.11.0
