@@ -10,7 +10,6 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
-from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -188,15 +187,12 @@ def exercise(s, d, case, lock):
     before = copy.deepcopy(s.inv)
     backup = d / (case + ".json")
     args = [recipe_path, "--map", d / "map.json", "--device", d / "device.json"]
-    if case == "legacy_locked":
-        import fcntl
-
-        legacy = d / ".meowlights" / lock.name
-        legacy.parent.mkdir()
-        with legacy.open("wb") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = run("library", "plan", *args, ok=False)
-            assert "busy" in result["error"] and s.reads == 0 and not s.writes
+    if case == "invalid_data_dir":
+        for value in ("", "relative"):
+            env = {**os.environ, "MEOWLIGHTS_DATA_DIR": value}
+            result = run("library", "plan", *args, ok=False, env=env)
+            assert "MEOWLIGHTS_DATA_DIR" in result["error"]
+            assert s.logins == 0 and s.reads == 0 and not s.writes
         return
     if case in ("off", "rgb", "no_storage", "single_movie"):
         result = run("library", "plan", *args, ok=False)
@@ -206,7 +202,12 @@ def exercise(s, d, case, lock):
             assert "max_movies" in result["error"]
         assert not s.writes
         return
-    plan = run("library", "plan", *args)
+    env = None
+    if case == "native_locked":
+        env = {**os.environ, "HOME": str(d), "XDG_STATE_HOME": str(d / "xdg-state")}
+        del env["MEOWLIGHTS_DATA_DIR"]
+        lock = d / ".local/state/meowlights/controllers" / lock.name
+    plan = run("library", "plan", *args, env=env)
     assert s.writes == []
     if case in ("space", "slots"):
         assert not plan["budget"]["fits"] and "approval" not in plan
@@ -248,7 +249,7 @@ def exercise(s, d, case, lock):
         data = json.loads(lock.read_bytes())
         data["created"] = 1
         lock.write_text(json.dumps(data))
-    if case == "locked":
+    if case in ("locked", "native_locked"):
         import fcntl
 
         other = d / "other.json"
@@ -257,19 +258,33 @@ def exercise(s, d, case, lock):
         runtime = d / "runtime"
         runtime.mkdir(mode=0o700, exist_ok=True)
         env = {
-            **os.environ,
+            **(os.environ if env is None else env),
             "XDG_RUNTIME_DIR": str(runtime),
             "XDG_STATE_HOME": str(d / "alt-state"),
         }
+        logins = s.logins
         with lock.open("rb") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             result = run(*cmd, ok=False, env=env)
-            assert "busy" in result["error"] and not s.writes
+            assert "busy" in result["error"]
+            result = run(
+                "serve",
+                d / "score.json",
+                "--map",
+                d / "map.json",
+                "--device",
+                other,
+                "--duration",
+                "1",
+                ok=False,
+                env=env,
+            )
+            assert "busy" in result["error"]
+        assert s.logins == logins and not s.writes and not backup.exists()
         return
     if case == "bad_path":
         cmd[cmd.index("--backup") + 1] = os.fsencode(d) + b"/invalid-\xff"
     reads = s.reads
-    env = None
     if case == "list_only" and sys.platform == "linux":
         runtime = d / "runtime"
         runtime.mkdir(mode=0o700, exist_ok=True)
@@ -337,34 +352,18 @@ def exercise(s, d, case, lock):
 with (
     tempfile.TemporaryDirectory() as tmp,
     HTTPServer(("127.0.0.1", 0), Controller) as s,
-    ExitStack() as cleanup,
 ):
-    d = Path(tmp)
+    d = Path(tmp).resolve()
     key = hashlib.sha256(uid.encode()).hexdigest() + ".lock"
-    if os.name == "nt":
-        # Windows Known Folders are not redirected by changing HOME. Use a
-        # unique synthetic controller and remove only its own lock files.
-        lock_dir = Path(os.environ["LOCALAPPDATA"]) / "meowlights"
-        legacy_dir = Path(os.environ["USERPROFILE"]) / ".meowlights"
-    else:
-        os.environ["HOME"] = tmp
-        os.environ["XDG_STATE_HOME"] = str(d / "xdg-state")
-        os.environ.pop("XDG_RUNTIME_DIR", None)
-        lock_dir = d / (
-            "Library/Application Support/meowlights"
-            if sys.platform == "darwin"
-            else ".local/state/meowlights"
-        )
-        legacy_dir = d / ".meowlights"
-    lock = lock_dir / "controllers" / key
-    had_legacy = legacy_dir.exists()
-    if os.name == "nt":
-        cleanup.callback(lock.unlink, missing_ok=True)
-        cleanup.callback((legacy_dir / key).unlink, missing_ok=True)
+    os.environ["MEOWLIGHTS_DATA_DIR"] = str(d / "data")
+    lock = d / "data" / "controllers" / key
     s.token = base64.b64encode(b"fixture!").decode()
     server = threading.Thread(target=s.serve_forever, args=(0.02,), daemon=True)
     server.start()
     (d / "map.json").write_text(json.dumps(layout))
+    (d / "score.json").write_text(
+        json.dumps({"scenes": [{"seconds": 1, "file": "amber.lua"}]})
+    )
     (d / "device.json").write_text(
         json.dumps(
             dict(
@@ -397,7 +396,9 @@ with (
     for case in (
         "superseded",
         "expired",
+        "invalid_data_dir",
         *(("locked", "bad_path") if os.name == "posix" else ()),
+        *(("native_locked",) if sys.platform == "linux" else ()),
         "space",
         "slots",
         "off",
@@ -427,11 +428,9 @@ with (
     ):
         exercise(s, d, case, lock)
         print("PASS", case)
-    assert lock.is_file() and legacy_dir.exists() == had_legacy
+    assert lock.is_file()
     if os.name == "posix":
         assert lock.parent.stat().st_mode & 0o077 == 0
-        exercise(s, d, "legacy_locked", lock)
-        print("PASS legacy_locked")
     wire = d / "amber" / "movie.wrgb"
     wire.write_bytes(b"X" + wire.read_bytes()[1:])
     reads = s.reads

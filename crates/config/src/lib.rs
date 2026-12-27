@@ -6,7 +6,7 @@ mod playlist;
 mod tests;
 mod tree;
 use anyhow::{Context, Result, ensure};
-use meowlights_protocol::{ConfigCommand as Command, check_private, valid_target};
+use meowlights_protocol::{ConfigCommand as Command, check_bind, valid_target};
 use meowlights_studio::{Project, Render, Snapshot, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,19 +17,13 @@ use std::{
 };
 pub use tree::Tree;
 
-#[derive(Deserialize, Serialize, Default, PartialEq, Clone)]
-#[serde(deny_unknown_fields, default)]
-struct Metrics {
-    enabled: bool,
-    peer: Option<Ipv4Addr>,
-}
 #[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct Server {
     pub listen: SocketAddrV4,
     pub read_only: bool,
     pub fps: u32,
-    metrics: Metrics,
+    pub metrics: bool,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -37,15 +31,8 @@ impl Default for Server {
             listen: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7491),
             read_only: true,
             fps: 30,
-            metrics: Metrics::default(),
+            metrics: false,
         }
-    }
-}
-impl Server {
-    pub fn peer(&self) -> Option<Ipv4Addr> {
-        self.metrics
-            .enabled
-            .then(|| self.metrics.peer.unwrap_or(Ipv4Addr::LOCALHOST))
     }
 }
 #[derive(Deserialize, Serialize)]
@@ -73,14 +60,11 @@ impl Root {
             root.version == 1 && root.devices.len() <= 32,
             "expected version 1 and at most 32 devices"
         );
-        check_private(root.server.listen)?;
+        check_bind(root.server.listen)?;
         ensure!(
             (1..=60).contains(&root.server.fps),
             "server.fps must be 1..60"
         );
-        if let Some(ip) = root.server.metrics.peer {
-            check_private(SocketAddrV4::new(ip, 1))?;
-        }
         let mut pins = BTreeSet::new();
         for (id, b) in &root.devices {
             ensure!(valid_target(id), "invalid device ID {id}");

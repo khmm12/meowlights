@@ -14,9 +14,9 @@ In the binary kit, use `./meowlights` instead of `./target/release/meowlights` a
 
 ## Workspace map
 
-`crates/cli` builds the single `meowlights` binary. Follow `server run` from `crates/cli/src/server.rs` to `crates/server/src/startup.rs` (TLS listener and workers), then `http.rs` (routes and authorization). Inside `server`, `managed` applies configuration changes and `sessions` owns playback on each output. `twinkly` implements controller I/O.
+`crates/cli` builds the single `meowlights` binary. Follow `server run` from `crates/cli/src/server.rs` to `crates/server/src/startup.rs` (HTTP(S) listener and workers), then `http.rs` (routes and authorization). Inside `server`, `managed` applies configuration changes and `sessions` owns playback on each output. `twinkly` implements controller I/O.
 
-- `protocol` defines shared requests and roles. `client` calls the private API over HTTPS. Both `cli` and `mcp` use it; MCP does not link the server or controller driver.
+- `protocol` defines shared requests and roles. `client` calls the private API over HTTP(S). Both `cli` and `mcp` use it; MCP does not link the server or controller driver.
 - `config` reads, validates and edits YAML offline. It compiles playlists into portable `studio` projects. `studio` also provides rendering and previews for CLI and MCP.
 - `player` computes the timeline and blends scenes without controlling hardware. `core` handles geometry and the Lua/WASM runtimes. `sdk` is the Rust interface for guest modules.
 
@@ -34,6 +34,7 @@ python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/follow.py target/release/meowlights
+unshare -Urn sh -ec 'ip link set lo up; python3 tests/transport.py target/release/meowlights'
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/meowlights

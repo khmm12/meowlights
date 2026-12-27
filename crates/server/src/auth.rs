@@ -1,7 +1,7 @@
 //! One invitation, one scoped grant. Only hashes of bearer tokens live in server state.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
-use meowlights_protocol::{Credential, Endpoint, Role, check_private, valid_digest};
+use meowlights_protocol::{Credential, Endpoint, Role, check_bind, valid_digest};
 use meowlights_studio::{bounded, digest, save};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,17 +26,59 @@ pub(crate) fn random() -> Result<String> {
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
     Ok(digest(&bytes))
 }
-pub fn endpoint(state: &Path) -> Result<Endpoint> {
-    let e: Endpoint = serde_json::from_slice(&bounded(&state.join("endpoint.json"))?)?;
-    check_private(e.listen)?;
-    Ok(e)
+
+// Only the server needs the bind override. Never send it in an invitation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<SocketAddrV4>,
+    #[serde(flatten)]
+    pub endpoint: Endpoint,
 }
-pub fn init(state: &Path, listen: SocketAddrV4) -> Result<Value> {
-    check_private(listen)?;
-    let identity = rcgen::generate_simple_self_signed(vec![listen.ip().to_string()])?;
-    let e = Endpoint {
-        listen,
-        certificate: B64.encode(identity.cert.der()),
+
+pub(crate) fn identity(state: &Path) -> Result<Identity> {
+    let id: Identity = serde_json::from_slice(&bounded(&state.join("endpoint.json"))?)?;
+    id.endpoint.validate()?;
+    if let Some(bind) = id.bind {
+        check_bind(bind)?;
+    }
+    ensure!(
+        state.join("key.der").try_exists()? == id.endpoint.certificate.is_some(),
+        "incomplete TLS identity"
+    );
+    Ok(id)
+}
+
+pub fn endpoint(state: &Path) -> Result<Endpoint> {
+    Ok(identity(state)?.endpoint)
+}
+
+pub fn init(
+    state: &Path,
+    listen: SocketAddrV4,
+    endpoint: Option<SocketAddrV4>,
+    tls: bool,
+) -> Result<Value> {
+    check_bind(listen)?;
+    let address = endpoint.unwrap_or_else(|| {
+        if listen.ip().is_unspecified() {
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, listen.port())
+        } else {
+            listen
+        }
+    });
+    let keys = tls
+        .then(|| rcgen::generate_simple_self_signed(vec![address.ip().to_string()]))
+        .transpose()?;
+    let endpoint = Endpoint {
+        address,
+        certificate: keys.as_ref().map(|keys| B64.encode(keys.cert.der())),
+    };
+    endpoint.validate()?;
+    let identity = Identity {
+        bind: (listen != address).then_some(listen),
+        endpoint,
     };
     let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -49,14 +91,16 @@ pub fn init(state: &Path, listen: SocketAddrV4) -> Result<Value> {
     for sub in ["invites", "grants", "revoked", "library"] {
         fs::create_dir(state.join(sub))?;
     }
+    if let Some(keys) = keys {
+        save(&state.join("key.der"), &keys.signing_key.serialize_der())?;
+    }
     save(
-        &state.join("key.der"),
-        &identity.signing_key.serialize_der(),
+        &state.join("endpoint.json"),
+        &serde_json::to_vec(&identity)?,
     )?;
-    save(&state.join("endpoint.json"), &serde_json::to_vec(&e)?)?;
     #[cfg(unix)]
     fs::File::open(state)?.sync_all()?;
-    Ok(json!({"ok":true,"endpoint":format!("https://{listen}")}))
+    Ok(json!({"ok":true,"endpoint":identity.endpoint.url()}))
 }
 pub fn invite(state: &Path, role: Role, out: &Path) -> Result<Value> {
     let e = endpoint(state)?;

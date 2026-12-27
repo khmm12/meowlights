@@ -24,6 +24,9 @@ pub fn config() -> Result<PathBuf> {
 }
 
 pub fn state() -> Result<PathBuf> {
+    if let Some(root) = meowlights_twinkly::data_root()? {
+        return Ok(root.join("state"));
+    }
     let base = base()?;
     absolute(
         base.state_dir()
@@ -37,15 +40,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn platform_defaults_are_absolute_distinct_paths() -> Result<()> {
-        let workspace = workspace()?;
-        let state = state()?;
-        let config = config()?;
-        assert!(workspace.is_absolute() && state.is_absolute() && config.is_absolute());
-        assert!(workspace.ends_with("meowlights/workspace"));
-        assert!(state.ends_with("meowlights/server"));
-        assert!(config.ends_with("meowlights/meowlights.yaml"));
-        assert_ne!(workspace, state);
+    fn platform_defaults_and_state_override() -> Result<()> {
+        const MODE: &str = "MEOWL_DATA_TEST_MODE";
+        const ENV: &str = "MEOWLIGHTS_DATA_DIR";
+        let root = std::env::temp_dir().join("meowlights-test-data");
+        if let Ok(mode) = std::env::var(MODE) {
+            let workspace = workspace()?;
+            let config = config()?;
+            assert!(workspace.is_absolute() && config.is_absolute());
+            assert!(workspace.ends_with("meowlights/workspace"));
+            assert!(config.ends_with("meowlights/meowlights.yaml"));
+            match mode.as_str() {
+                "default" => {
+                    let state = state()?;
+                    assert!(state.is_absolute() && state.ends_with("meowlights/server"));
+                    assert_ne!(workspace, state);
+                }
+                "absolute" => assert_eq!(state()?, root.join("state")),
+                "empty" | "relative" => assert!(state().unwrap_err().to_string().contains(ENV)),
+                _ => panic!("unknown test case {mode}"),
+            }
+            return Ok(());
+        }
+        // Isolate environment changes from concurrent tests.
+        for (mode, value) in [
+            ("default", None),
+            ("absolute", Some(root)),
+            ("empty", Some(PathBuf::new())),
+            ("relative", Some(PathBuf::from("relative"))),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "paths::tests::platform_defaults_and_state_override",
+                ])
+                .env(MODE, mode);
+            match value {
+                Some(value) => child.env(ENV, value),
+                None => child.env_remove(ENV),
+            };
+            let output = child.output()?;
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
         Ok(())
     }
 
@@ -89,6 +130,7 @@ mod tests {
             let child = std::process::Command::new(std::env::current_exe()?)
                 .arg("xdg_absolute_overrides_and_relative_fallbacks")
                 .env(MODE, mode)
+                .env_remove("MEOWLIGHTS_DATA_DIR")
                 .env("HOME", &home)
                 .env("XDG_DATA_HOME", data)
                 .env("XDG_STATE_HOME", state)

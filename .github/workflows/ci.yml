@@ -84,6 +84,9 @@ jobs:
           for suite in smoke show player follow rig library discovery agent connected rig_mcp discovery_mcp config config_mcp; do
             python3 "$GITHUB_WORKSPACE/tests/$suite.py" "$PWD/meowlights"
           done
+          # Never expose a wildcard test listener to the runner network.
+          sudo unshare -n sh -ec 'ip link set lo up; exec runuser -u "$1" -- python3 "$2" "$3"' \
+            sh "$USER" "$GITHUB_WORKSPACE/tests/transport.py" "$PWD/meowlights"
       - name: Test and save the exact server image for release
         run: |
           docker tag meowlights:ci-amd64 meowlights:ci

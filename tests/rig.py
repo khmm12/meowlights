@@ -90,7 +90,7 @@ def independent(cli):
     root = cli.root
     manifest = studio_rig(root)
     cli.init()
-    with cli.server("--rig", manifest, "--fps", str(FPS), "--metrics-peer", LOOPBACK):
+    with cli.server("--rig", manifest, "--fps", str(FPS), "--metrics"):
         status = cli.remote("status")
         assert status["role"] == "operator" and len(status["targets"]) == 2
         targets = {s["id"]: s for s in status["targets"]}

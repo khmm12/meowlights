@@ -1,5 +1,5 @@
 //! Runtime for a private MeowLights installation. The CLI owns the process;
-//! this crate owns controller sessions, approvals and the HTTPS listener.
+//! this crate owns controller sessions, approvals and the HTTP(S) listener.
 mod auth;
 pub mod bonjour;
 pub mod devices;
@@ -38,8 +38,7 @@ pub struct ServerOptions {
     pub discovery: meowlights_twinkly::discovery::Options,
 }
 pub struct Settings {
-    pub metrics_dir: Option<PathBuf>,
-    pub metrics_peer: Option<std::net::Ipv4Addr>,
+    pub metrics: bool,
     pub state: PathBuf,
     pub rig: Option<PathBuf>,
     pub map: Option<PathBuf>,
@@ -51,8 +50,6 @@ pub struct Settings {
 }
 struct Service {
     shutdown: Arc<AtomicBool>,
-    metrics_dir: Option<PathBuf>,
-    metrics_peer: Option<std::net::Ipv4Addr>,
     fps: u32,
     state: PathBuf,
     outputs: Vec<Arc<Output>>,
@@ -97,8 +94,6 @@ impl Service {
             shutdown,
             outputs: outputs.into_iter().map(Arc::new).collect(),
             managed: None,
-            metrics_dir: settings.metrics_dir,
-            metrics_peer: settings.metrics_peer,
             fps: settings.fps,
             state: settings.state,
             limit: Arc::new(Semaphore::new(4)),

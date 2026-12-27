@@ -1,5 +1,5 @@
 //! Opt-in DNS-SD hints. Discovery neither connects nor establishes trust;
-//! pairing still requires an invitation with a pinned certificate.
+//! pairing still requires an invitation.
 use anyhow::{Context, Result, ensure};
 use mdns_sd::{
     DaemonStatus, IfKind, IfPredicate, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo,
@@ -49,7 +49,7 @@ impl Daemon {
                     && interfaces[0]
                         .ipv4()
                         .is_some_and(|v4| v4.is_joined() && v4.addrs() == [IpAddr::V4(ip)]),
-                "mDNS requires one available private LAN interface matching the listener"
+                "mDNS requires one available private LAN interface matching the endpoint"
             );
         }
         Ok(daemon)
@@ -64,7 +64,7 @@ impl Drop for Daemon {
     }
 }
 
-/// Keep this guard alive only while the HTTPS listener is running.
+/// Keep this guard alive only while the server is running.
 #[must_use]
 pub struct Advertisement {
     daemon: Daemon,
@@ -99,14 +99,14 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
 }
 
-fn service(name: &str, listen: SocketAddrV4) -> Result<ServiceInfo> {
+fn service(name: &str, listen: SocketAddrV4, scheme: &str) -> Result<ServiceInfo> {
     ensure!(
         valid_name(name),
         "expected a 1–63 byte server name using letters, numbers, spaces or ._-()"
     );
     ensure!(
         listen.ip().is_private() && listen.port() != 0,
-        "mDNS requires a private LAN IPv4 listener with a fixed port"
+        "mDNS requires a private LAN IPv4 endpoint with a fixed port"
     );
     let ip = IpAddr::V4(*listen.ip());
     // Don't publish the machine's hostname or auto-include its other addresses.
@@ -117,14 +117,14 @@ fn service(name: &str, listen: SocketAddrV4) -> Result<ServiceInfo> {
         &host,
         ip,
         listen.port(),
-        &[("version", env!("CARGO_PKG_VERSION"))][..],
+        &[("version", env!("CARGO_PKG_VERSION")), ("scheme", scheme)][..],
     )?;
     info.set_interfaces(vec![IfKind::Addr(ip)]);
     Ok(info)
 }
 
-pub fn advertise(name: &str, listen: SocketAddrV4) -> Result<Advertisement> {
-    let info = service(name, listen)?;
+pub fn advertise(name: &str, listen: SocketAddrV4, scheme: &str) -> Result<Advertisement> {
+    let info = service(name, listen, scheme)?;
     let daemon = Daemon::open(Some(*listen.ip()))?;
     let fullname = info.get_fullname().to_owned();
     daemon.0.register(info)?;
@@ -132,7 +132,7 @@ pub fn advertise(name: &str, listen: SocketAddrV4) -> Result<Advertisement> {
 }
 
 #[derive(Default)]
-struct Servers(BTreeMap<SocketAddrV4, (String, String)>);
+struct Servers(BTreeMap<SocketAddrV4, (String, String, &'static str)>);
 
 impl Servers {
     fn update(&mut self, event: ServiceEvent) {
@@ -140,7 +140,7 @@ impl Servers {
             ServiceEvent::ServiceResolved(info) => self.resolved(&info),
             ServiceEvent::ServiceRemoved(ty, fullname) if ty == SERVICE => {
                 let removed = instance_name_unescaped(&fullname);
-                self.0.retain(|_, (name, _)| *name != removed);
+                self.0.retain(|_, (name, ..)| *name != removed);
             }
             _ => {}
         }
@@ -152,26 +152,31 @@ impl Servers {
         }
         let name = instance_name_unescaped(&info.fullname);
         let version = info.get_property_val_str("version").unwrap_or_default();
+        let scheme = match info.get_property_val_str("scheme") {
+            Some("http") => "http",
+            Some("https") => "https",
+            _ => return,
+        };
         if !valid_name(&name)
             || info.fullname != format!("{}.{SERVICE}", name.replace('.', "\\."))
             || !valid_version(version)
         {
             return;
         }
-        self.0.retain(|_, (old, _)| *old != name);
+        self.0.retain(|_, (old, ..)| *old != name);
         for ip in info.get_addresses_v4() {
             if ip.is_private() && self.0.len() < MAX_SERVERS {
                 self.0.insert(
                     SocketAddrV4::new(ip, info.port),
-                    (name.clone(), version.to_owned()),
+                    (name.clone(), version.to_owned(), scheme),
                 );
             }
         }
     }
 
     fn json(&self) -> Value {
-        let servers: Vec<_> = self.0.iter().map(|(addr, (name, version))| {
-            json!({"name":name, "endpoint":format!("https://{addr}"), "version":version})
+        let servers: Vec<_> = self.0.iter().map(|(addr, (name, version, scheme))| {
+            json!({"name":name, "endpoint":format!("{scheme}://{addr}"), "version":version})
         }).collect();
         json!({"ok":true, "servers":servers})
     }
@@ -209,7 +214,7 @@ mod tests {
             "100.64.0.1:80",
             "8.8.8.8:53",
         ] {
-            assert!(service("Studio", addr.parse().unwrap()).is_err());
+            assert!(service("Studio", addr.parse().unwrap(), "https").is_err());
         }
         for name in [
             "",
@@ -219,14 +224,16 @@ mod tests {
             "bad\x1b[2J",
             &"Я".repeat(32),
         ] {
-            assert!(service(name, LISTEN).is_err());
+            assert!(service(name, LISTEN, "https").is_err());
         }
     }
 
     #[test]
     fn round_trip_only_discloses_the_selected_endpoint_name_and_version() {
-        let info = service("Ёлка 1.2", LISTEN).unwrap().as_resolved_service();
-        assert_eq!(info.get_properties().len(), 1);
+        let info = service("Ёлка 1.2", LISTEN, "https")
+            .unwrap()
+            .as_resolved_service();
+        assert_eq!(info.get_properties().len(), 2);
         assert_eq!(info.get_addresses().len(), 1);
         let mut servers = Servers::default();
         for _ in 0..2 {
@@ -259,7 +266,7 @@ mod tests {
                 "test.local.",
                 "192.168.10.2",
                 port,
-                &[("version", version)][..],
+                &[("version", version), ("scheme", "https")][..],
             )
             .unwrap();
             servers.resolved(&info.as_resolved_service());
@@ -271,7 +278,11 @@ mod tests {
             "test.local.",
             "::1,127.0.0.1,8.8.8.8,100.64.0.1,169.254.1.1,192.168.10.2",
             80,
-            &[("version", "1.2.3"), ("other", "ignored")][..],
+            &[
+                ("version", "1.2.3"),
+                ("scheme", "https"),
+                ("other", "ignored"),
+            ][..],
         )
         .unwrap();
         servers.resolved(&info.as_resolved_service());
@@ -296,12 +307,12 @@ mod tests {
             .map(|s| s.split_once(':').unwrap().0.trim())
             .collect();
         assert_eq!(interfaces, ["lo"]);
-        assert!(advertise("Absent", "10.232.0.2:7491".parse().unwrap()).is_err());
-        let ad = advertise("Loopback", LISTEN).unwrap();
+        assert!(advertise("Absent", "10.232.0.2:7491".parse().unwrap(), "http").is_err());
+        let ad = advertise("Loopback", LISTEN, "http").unwrap();
         assert_eq!(
             discover().unwrap()["servers"],
             json!([{
-                "name":"Loopback", "endpoint":"https://10.232.0.1:7491", "version":env!("CARGO_PKG_VERSION")
+                "name":"Loopback", "endpoint":"http://10.232.0.1:7491", "version":env!("CARGO_PKG_VERSION")
             }])
         );
         drop(ad);

@@ -41,7 +41,7 @@ fn shutdown_flag() -> Result<Arc<AtomicBool>> {
 #[command(
     name = "meowlights",
     version,
-    about = "Spatial RGBW effects • offline by default; private HTTPS is opt-in"
+    about = "Spatial RGBW effects • offline by default; server mode is opt-in"
 )]
 struct Cli {
     #[arg(
@@ -55,7 +55,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Manage a private HTTPS library and its local trust policy
+    /// Manage a private HTTP(S) library and its local trust policy
     Server {
         #[command(subcommand)]
         command: server::Server,
@@ -73,7 +73,7 @@ enum Action {
         #[arg(long)]
         profile: PathBuf,
     },
-    /// Access a paired server over private HTTPS
+    /// Access a paired server over HTTP or pinned HTTPS
     Remote {
         #[arg(long)]
         profile: PathBuf,
@@ -427,14 +427,7 @@ mod tests {
             "--rig",
             "rig.json",
         ];
-        let server_options = [
-            "--fps",
-            "24",
-            "--metrics-dir",
-            "metrics",
-            "--metrics-peer",
-            "127.0.0.1",
-        ];
+        let server_options = ["--fps", "24", "--metrics"];
         assert!(Cli::try_parse_from(rig.into_iter().chain(server_options)).is_ok());
         for conflict in [
             &["--map", "map.json"][..],
@@ -461,8 +454,6 @@ mod tests {
                 "--read-only",
                 "--state",
                 "private",
-                "--metrics-dir",
-                "metrics",
             ]))
             .is_ok()
         );
@@ -473,7 +464,7 @@ mod tests {
             &["--allow", "project.json"],
             &["--allow-show", "show.json"],
             &["--fps", "24"],
-            &["--metrics-peer", "127.0.0.1"],
+            &["--metrics"],
             &["--map", "map.json"],
             &["--device", "pin.json"],
             &["--follow-playlist"],

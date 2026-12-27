@@ -1,16 +1,19 @@
 """Exercise trusted shows and playlist following against a loopback controller."""
 
 import argparse
+import base64
 import hashlib
+import http.client
 import json
 import os
 import re
 import socket
+import ssl
 import subprocess as sp
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import HTTPServer
 from pathlib import Path
 
@@ -137,7 +140,7 @@ class CLI:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind((LOOPBACK, 0))
             port = sock.getsockname()[1]
-        self.admin("init", "--listen", f"{LOOPBACK}:{port}")
+        self.admin("init", "--listen", f"{LOOPBACK}:{port}", "--tls")
 
     @contextmanager
     def server(self, *args, failed_release=False, pair=True):
@@ -147,10 +150,11 @@ class CLI:
 
             def listening():
                 assert proc.poll() is None, log.read_text(errors="replace")
-                return b"listening https://" in log.read_bytes()
+                data = log.read_bytes()
+                return b"listening http://" in data or b"listening https://" in data
 
             try:
-                wait_for("HTTPS listener", listening)
+                wait_for("server listener", listening)
                 if pair:
                     invite = self.root / "operator.invite"
                     self.admin("invite", "--role", "operator", "-o", invite)
@@ -424,9 +428,7 @@ def expired_preflight(cli, s, cmd):
 
 
 def reject_restore(cli, s, cmd):
-    metrics = cli.root / "metrics"
-    metrics.mkdir()
-    with cli.server(*cmd, "--metrics-dir", metrics, failed_release=True):
+    with cli.server(*cmd, "--metrics", failed_release=True):
         [approved] = until_idle(cli, "playlist")["approved"]
         observe(s, "off")
         session = start_playing(
@@ -439,11 +441,17 @@ def reject_restore(cli, s, cmd):
             "subsequent playlist polls", lambda: s.mode_reads[reads:].count("playlist") >= 2
         )
         assert status_at(cli, "playlist", "failed"), cli.remote("status")
-        wait_for(
-            "failed release gauge",
-            lambda: "meowlights_failed 1" in (metrics / "meowlights.prom").read_text(),
-            timeout=14,
-        )
+        endpoint = json.loads(cli.profile.read_bytes())["endpoint"]
+        host, port = endpoint["listen"].split(":")
+        assert host == LOOPBACK
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=base64.b64decode(endpoint["certificate"]))
+        conn = http.client.HTTPSConnection(host, int(port), context=ctx, timeout=5)
+        with closing(conn):
+            conn.request("GET", "/metrics")
+            response = conn.getresponse()
+            assert response.status == 200, response.status
+            assert b"meowlights_failed 1" in response.read().splitlines()
         assert s.position == 0 and s.writes.count("playlist/current") == 1
     print("PASS failed restoration stays visible through later polls and shutdown")
 

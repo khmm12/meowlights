@@ -72,7 +72,7 @@ async def session(cli, path, profile):
 
 if __name__ == "__main__":
     with sandbox() as (cli, path):
-        cli.admin("init", "--config", path)
+        cli.admin("init", "--config", path, "--tls")
         with cli.server("--config", path):
             for role in ("reader", "author"):
                 asyncio.run(session(cli, path, pair(cli, role)))

@@ -1,9 +1,9 @@
-//! Paired HTTPS client. Only the server knows controller addresses and pins.
+//! Paired HTTP(S) client. Only the server knows controller addresses and pins.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_protocol::{
-    ConfigCommand, Credential, DeviceCommand, Endpoint, Play, Pull, Role, Stop, check_private,
-    valid_digest, valid_target,
+    ConfigCommand, Credential, DeviceCommand, Endpoint, Play, Pull, Role, Stop, valid_digest,
+    valid_target,
 };
 use meowlights_studio::{Project, Target, bounded, digest, save};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ impl Client {
     pub fn open(path: &Path) -> Result<Self> {
         let credential: Credential = serde_json::from_slice(&bounded(path)?)
             .map_err(|_| anyhow::anyhow!("invalid profile"))?;
-        check_private(credential.endpoint.listen)?;
+        credential.endpoint.validate()?;
         ensure!(
             valid_digest(&credential.id) && valid_digest(&credential.token),
             "invalid profile"
@@ -29,22 +29,27 @@ impl Client {
 }
 
 pub fn health(endpoint: &Endpoint) -> Result<Value> {
-    check_private(endpoint.listen)?;
+    endpoint.validate()?;
     let reply = agent(endpoint)?
-        .get(format!("https://{}/healthz", endpoint.listen))
+        .get(format!("{}/healthz", endpoint.url()))
         .call()?;
     ensure!(reply.status().is_success(), "server is not ready");
     Ok(json!({"ok":true}))
 }
 fn agent(endpoint: &Endpoint) -> Result<ureq::Agent> {
-    let der = B64.decode(&endpoint.certificate)?;
-    let roots = RootCerts::new_with_certs(&[Certificate::from_der(&der).to_owned()]);
-    let tls = TlsConfig::builder()
-        .root_certs(roots)
-        .unversioned_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider().into())
-        .build();
-    let agent = ureq::Agent::config_builder()
-        .tls_config(tls)
+    let mut config = ureq::Agent::config_builder();
+    if let Some(pin) = &endpoint.certificate {
+        let der = B64.decode(pin)?;
+        let roots = RootCerts::new_with_certs(&[Certificate::from_der(&der).to_owned()]);
+        let tls = TlsConfig::builder()
+            .root_certs(roots)
+            .unversioned_rustls_crypto_provider(
+                rustls::crypto::aws_lc_rs::default_provider().into(),
+            )
+            .build();
+        config = config.tls_config(tls);
+    }
+    let agent = config
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(30)))
@@ -67,7 +72,7 @@ fn player_path(target: Option<&str>, action: &'static str) -> Result<Cow<'static
 impl Client {
     fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
         let c = &self.credential;
-        let url = format!("https://{}/v1/{action}", c.endpoint.listen);
+        let url = format!("{}/v1/{action}", c.endpoint.url());
         let mut reply = self
             .agent
             .post(url)

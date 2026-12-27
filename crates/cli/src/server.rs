@@ -16,18 +16,24 @@ const LOOPBACK: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7491);
 pub enum Server {
     /// Browse local mDNS advertisements without pairing or trusting any server
     Discover,
-    /// Generate an HTTPS identity for a fixed private IPv4 address
+    /// Initialize an HTTP server for a trusted network, or use --tls
     Init {
         #[arg(long)]
         state: Option<PathBuf>,
-        /// HTTPS address (defaults to 127.0.0.1:7491 without --config)
+        /// IPv4 bind address (defaults to 127.0.0.1:7491 without --config)
         #[arg(long)]
         listen: Option<SocketAddrV4>,
+        /// Concrete address for invitations and health (wildcard defaults to loopback)
+        #[arg(long)]
+        endpoint: Option<SocketAddrV4>,
+        /// Use pinned HTTPS. Without this flag HTTP transmits tokens in cleartext
+        #[arg(long)]
+        tls: bool,
         /// Use the listen address from this YAML configuration
         #[arg(long, value_name = "PATH", conflicts_with = "listen")]
         config: Option<PathBuf>,
     },
-    /// Probe the configured HTTPS server with its pinned certificate
+    /// Probe the configured client endpoint
     Health {
         #[arg(long)]
         state: Option<PathBuf>,
@@ -47,13 +53,13 @@ pub enum Server {
         state: Option<PathBuf>,
         id: String,
     },
-    /// Run a private HTTPS library and player. New default state listens on loopback
+    /// Run a private HTTP(S) library and player. New default state listens on loopback
     Run {
         /// Existing server state (omit to use or initialize the platform default)
         #[arg(long)]
         state: Option<PathBuf>,
         /// Load YAML playlists and assignments. Enroll devices locally with `device add --state` first.
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["manage_devices", "rig", "allow", "allow_show", "fps", "metrics_peer", "map", "device", "follow_playlist"])]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["manage_devices", "rig", "allow", "allow_show", "fps", "metrics", "map", "device", "follow_playlist"])]
         config: Option<PathBuf>,
         /// Block API edits even if YAML allows them
         #[arg(long, requires = "config")]
@@ -72,12 +78,9 @@ pub enum Server {
         discovery_address: Option<Ipv4Addr>,
         #[arg(long, hide = true, requires = "manage_devices", value_parser = fixture_ports)]
         discovery_fixture: Option<(u16, u16, u16)>,
-        /// Allow GET /metrics from this exact private IPv4 address only
+        /// Expose unauthenticated GET /metrics on the server socket
         #[arg(long)]
-        metrics_peer: Option<std::net::Ipv4Addr>,
-        /// Atomically refresh meowlights.prom in an existing dedicated directory
-        #[arg(long)]
-        metrics_dir: Option<PathBuf>,
+        metrics: bool,
         /// Local rig manifest defining named outputs and their trust policy
         #[arg(long, conflicts_with_all = ["map", "device", "allow", "allow_show", "follow_playlist"])]
         rig: Option<PathBuf>,
@@ -117,7 +120,7 @@ fn default_server(config: Option<&Path>) -> Result<PathBuf> {
     let path = paths::state()?;
     if !path.try_exists()? {
         let listen = config_listen(config)?;
-        server::init(&init_path()?, listen)?;
+        server::init(&init_path()?, listen, None, false)?;
     }
     Ok(path)
 }
@@ -133,13 +136,15 @@ impl Server {
             Self::Init {
                 state,
                 listen,
+                endpoint,
+                tls,
                 config,
             } => {
                 let listen = match listen {
                     Some(listen) => listen,
                     None => config_listen(config.as_deref())?,
                 };
-                server::init(&state.map_or_else(init_path, Ok)?, listen)
+                server::init(&state.map_or_else(init_path, Ok)?, listen, endpoint, tls)
             }
             Self::Invite { state, role, out } => {
                 server::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
@@ -156,8 +161,7 @@ impl Server {
                 discovery_interface,
                 discovery_address,
                 discovery_fixture,
-                metrics_peer,
-                metrics_dir,
+                metrics,
                 rig,
                 map,
                 device,
@@ -170,8 +174,7 @@ impl Server {
                 server::run_with_options(
                     Settings {
                         state: state.map_or_else(|| default_server(config.as_deref()), Ok)?,
-                        metrics_peer,
-                        metrics_dir,
+                        metrics,
                         rig,
                         map,
                         device,

@@ -2,9 +2,13 @@
 
 # Connected Mode: a private library and player
 
-Keep MCP on the **tool runner**, not on the public internet. The same stdio process can use a paired HTTPS profile over a LAN or VPN. The model provider needs no route to your home. If the runner cannot reach the server, send a `.meow.json` file instead. No relay or inbound connection to the runner.
+Keep MCP on the **tool runner**, not on the public internet. The same stdio process can use a paired HTTP or HTTPS profile over a LAN or VPN. The model provider needs no route to your home. If the runner cannot reach the server, send a `.meow.json` file instead. No relay or inbound connection to the runner.
 
-**Try it on one machine.** Run these commands in the unpacked kit (in a source checkout substitute `./target/release/meowlights`). Use a private directory. The default `127.0.0.1:7491` is local only. For two machines, pass `--listen PRIVATE_IPV4:7491` at initialization. Use a fixed LAN or VPN address; restrict the port to trusted peers with a firewall. Do not forward the port or put it behind public ingress.
+**Try it on one machine.** Run these commands in the unpacked kit (in a source checkout substitute `./target/release/meowlights`). Use a private directory. The default `127.0.0.1:7491` is local only. Fresh installations use HTTP, which sends tokens in cleartext. On shared networks add `--tls` at initialization and restrict access with a firewall.
+
+**Two machines.** For example: `server init --listen 0.0.0.0:7491 --endpoint 192.168.1.20:7491 --tls`. `--listen` binds the socket. `--endpoint` supplies the address for invitations, health checks, mDNS and the certificate. It defaults to the bind address, or `127.0.0.1` on the same port for a wildcard. Pick an address reachable from the clients and server. YAML at startup overrides the bind address, not the address in profiles.
+
+**Upgrading from 0.10.** Skip `init`. Existing TLS state and pinned profiles stay on HTTPS. There is no automatic fallback to HTTP. New HTTP profiles explicitly store `certificate: null`.
 
 ```sh
 ./meowlights server init --state .meowlights-server
@@ -12,7 +16,7 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 ./meowlights server run --state .meowlights-server --allow examples/winter.meow.json
 ```
 
-**On the runner**, use another terminal. Transfer the invitation securely; it carries a one-use secret and the server certificate. Pair within ten minutes. Keep the grant ID printed by `invite`. Use the JSON below in place of the [local MCP entry](agents.md), substituting absolute paths. Give each agent its own profile and workspace.
+**On the runner**, use another terminal. Transfer the invitation securely; it carries a one-use secret and, for HTTPS, the server certificate. Pair within ten minutes. Keep the grant ID printed by `invite`. Use the JSON below in place of the [local MCP entry](agents.md), substituting absolute paths. Give each agent its own profile and workspace.
 
 ```sh
 ./meowlights pair editor.meow-invite --profile home.meow-profile
@@ -33,7 +37,7 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 **Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
 
-## Find lights and assign a playlist (0.9)
+## Find lights and assign a playlist
 
 **On the same LAN, no agent.** `device discover` asks compatible Twinkly RGBW controllers to identify themselves. It does not log in or change the lights. Pick one UID (or a unique exact name) from the result and substitute it for `DEVICE_UID`. For a **new** private state directory:
 
@@ -61,7 +65,7 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 Use the [named playback commands](#multiple-devices-one-library) below. Add `--follow-playlist` to **assign** only to opt into automatic playback on the next OFF → stable playlist transition. Reassign without it to return to manual operation. If DHCP changes the address, run `device refresh fir --profile home.meow-profile`; the UID must still match. If broadcasts cannot reach the lights, choose a local adapter with `--interface` or a known private IP with `--address` on the local command. For remote discovery only the server owner can set `--discovery-interface` or `--discovery-address` at startup.
 
-**Server discovery is separate.** On a private LAN listener, add `--advertise Studio` to `server run`. On the client, `./meowlights server discover` lists mDNS announcements on the local link. An announcement is not an identity: still pair using a trusted invitation. No public registration, automatic pairing or background search for lights.
+**Server discovery is separate.** With a private LAN endpoint on a local interface, add `--advertise Studio` to `server run`. On the client, `./meowlights server discover` lists mDNS announcements on the local link. An announcement is not an identity: still pair using a trusted invitation. No public registration, automatic pairing or background search for lights.
 
 **Trust and state.** `--manage-devices` replaces static flags such as `--rig` and `--allow`. Only enable it if you trust **every operator** to enroll devices and approve published revisions. Connected operators use `discover_devices`, `add_device`, `list_devices`, `refresh_device` and `assign_playlist` over MCP. Reconnect to load newly added geometry. Remote clients cannot provide a filesystem path or direct discovery at an arbitrary IP.
 
@@ -69,15 +73,15 @@ The private `devices.json` in server state stores pins, layouts, assignments and
 
 ### Where state lives
 
-Without `--state`, `server run` uses the user’s server directory and initializes a missing one on `127.0.0.1:7491`. On Linux the defaults are `$XDG_STATE_HOME/meowlights/server` (normally `~/.local/state/meowlights/server`) and `$XDG_DATA_HOME/meowlights/workspace` for MCP (normally `~/.local/share/meowlights/workspace`). On macOS and Windows the same suffixes live under Application Support and Local AppData respectively. Explicit `--state` and `--workspace` still win.
+Without `--state`, `server run` uses the user’s server directory and initializes a missing one for HTTP at the YAML address or `127.0.0.1:7491`. On Linux the defaults are `$XDG_STATE_HOME/meowlights/server` (normally `~/.local/state/meowlights/server`) and `$XDG_DATA_HOME/meowlights/workspace` for MCP (normally `~/.local/share/meowlights/workspace`). On macOS and Windows the same suffixes live under Application Support and Local AppData respectively. Explicit `--state` and `--workspace` still win.
 
-Controller locks stay in one location per user, independent of XDG overrides (`~/.local/state/meowlights/controllers` on Linux). Stop and disable older players before upgrading and regenerate pending upload plans. Existing `~/.meowlights` locks are honored, but the new player never creates that directory. Do not remove lock directories while a player is running.
+Set `MEOWLIGHTS_DATA_DIR` to an absolute installation root for server `state/` and controller locks in `controllers/`. Docker sets it to `/data`. Without it, Linux locks live under `~/.local/state/meowlights/controllers`, independent of XDG and `--state`. All processes driving the same lights must share a lock directory. Stop and disable older players before upgrading and regenerate pending upload plans. Locks in `~/.meowlights` are no longer read. Never remove lock directories while a player is running.
 
 ## Local shows and automatic playback
 
 `--allow-show show.json` reads a trusted [file score](playback.md) and its local assets **once**, not on each loop. In `status`, find `source: "local_show"`; its `revision` is the offline `score_sha256`. Compare `wire_sha256` and fps with `show` on the same map. Edits take effect only after a restart. No client can supply a server path. A local score is not a downloadable project.
 
-**The following command can drive real lights.** Stop every other player first. Use a private device pin and the original map. The server process needs a writable `$HOME` for its controller lock (e.g. `-e HOME=/data` in the container). Mount the trusted files read-only, separate from writable server state.
+**The following command can drive real lights.** Stop every other player first. Use a private device pin and the original map. The controller lock directory must be writable. Mount the trusted files read-only, separate from writable server state.
 
 ```sh
 ./meowlights server run --state .meowlights-server --map tree.json --device device.json \
@@ -114,23 +118,25 @@ The first two commands below work with any role. The last two require an **opera
 
 ## Docker · Linux x86_64
 
-The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. Host networking lets the server bind the exact private IP in its certificate. This example binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. If registry access is unavailable, load the release’s `docker-linux-x86_64.tar.gz` with `docker load -i FILE` and use `image=meowlights:ci` instead.
+The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. This example uses host networking to avoid port publishing and binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. If registry access is unavailable, load the release’s `docker-linux-x86_64.tar.gz` with `docker load -i FILE` and use `image=meowlights:ci` instead.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.8.0
+image=ghcr.io/khmm12/meowlights:0.11.0
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \
     --user "$(id -u):$(id -g)" -v "$PWD/lights-data:/data" "$image" "$@"
 }
-run_lights server init --state /data/state
-run_lights server run --state /data/state --allow examples/winter.meow.json
+run_lights server init
+run_lights server run --allow examples/winter.meow.json
 ```
 
-In another terminal use `./meowlights server health --state lights-data/state` with the native kit. This checks the pinned HTTPS listener, not a controller. Use the same state path for invitations. Keep this directory private and outside the source tree.
+In another terminal use `./meowlights server health --state lights-data/state` with the native kit. This checks the server endpoint, not a controller. Use the same state path for invitations. Keep this directory private and outside the source tree.
 
 ## Prometheus
 
-Both exports are off by default. On `server run`, `--metrics-peer IP` enables HTTPS `GET /metrics` only for that exact private source IPv4 address. This is source filtering, **not bearer authentication**. Never configure a proxy or shared NAT as the peer. Pin the certificate from `endpoint.json` (base64 DER `certificate`, convert to PEM for `tls_config.ca_file`); never disable TLS verification.
+`GET /metrics` returns 404 by default. Use `server.metrics: true` in YAML or `server run --metrics` without YAML. Metrics are unauthenticated on the same port and scheme as the API. Restrict access with a firewall. For HTTPS, convert the `certificate` in `endpoint.json` (base64 DER) to PEM for `tls_config.ca_file`.
 
-Alternatively `--metrics-dir DIR` atomically replaces `DIR/meowlights.prom` every ten seconds. Give it a dedicated writable directory for node_exporter’s textfile collector. The last sample remains after shutdown: check `time() - meowlights_snapshot_timestamp_seconds` before trusting gauges. `meowlights_following` indicates automatic playback policy, not an active stream. `meowlights_live` means a device was configured, not that it is connected. `rate(meowlights_frames_total[2m])` counts completed frame callbacks, including simulation, not UDP delivery. Compare with `meowlights_target_fps` during playback and inspect `meowlights_skipped_frames_total` and `meowlights_playback_failures_total`. Counters reset on process restart.
+On upgrade, replace the old `metrics: {enabled: true, peer: ...}` mapping with `metrics: true`. The `--metrics-peer` and `--metrics-dir` options are gone. Scrape the server directly and remove the old textfile from node_exporter.
+
+`meowlights_following` indicates automatic playback policy, not an active stream. `meowlights_live` means a device was configured, not that it is connected. `rate(meowlights_frames_total[2m])` counts completed frame callbacks, including simulation, not UDP delivery. Compare with `meowlights_target_fps` during playback and inspect `meowlights_skipped_frames_total` and `meowlights_playback_failures_total`. Counters reset on process restart.

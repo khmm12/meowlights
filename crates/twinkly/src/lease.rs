@@ -11,16 +11,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) struct Lease {
-    current: LockedFile,
-    legacy: Option<LockedFile>,
-}
+pub(crate) struct Lease(File);
 
-struct LockedFile(File);
+impl Lease {
+    pub fn acquire(target: &Target) -> Result<Self> {
+        Self::acquire_at(&controllers_dir()?, &target.uid)
+    }
 
-impl LockedFile {
-    fn acquire(path: &Path) -> Result<Self> {
-        match fs::symlink_metadata(path) {
+    fn acquire_at(dir: &Path, uid: &str) -> Result<Self> {
+        private_dir(dir)?;
+        let path = dir.join(format!("{:x}.lock", Sha256::digest(uid.as_bytes())));
+        match fs::symlink_metadata(&path) {
             Ok(meta) => ensure!(meta.is_file(), "invalid controller lock file"),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err).context("cannot check controller lock file"),
@@ -60,7 +61,7 @@ impl LockedFile {
     }
 }
 
-impl Drop for LockedFile {
+impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -69,21 +70,33 @@ impl Drop for LockedFile {
 #[derive(Serialize, Deserialize)]
 struct Pending {
     binding: String,
+    // Reject outstanding tickets from before the single-lock migration.
+    #[serde(rename = "approval_v1")]
     ticket: String,
     created: u64,
-    legacy: bool,
 }
 
-fn legacy_marker(ticket: &str) -> String {
-    format!("meowlights/v0.9 {:x}", Sha256::digest(ticket.as_bytes()))
+/// Optional shared storage root for all commands in an installation.
+pub fn data_root() -> Result<Option<PathBuf>> {
+    let root = std::env::var_os("MEOWLIGHTS_DATA_DIR").map(PathBuf::from);
+    ensure!(
+        root.as_ref().is_none_or(|p| p.is_absolute()),
+        "MEOWLIGHTS_DATA_DIR must be an absolute path"
+    );
+    Ok(root)
 }
 
 // Store the approval on the same inode as the lock, not in a runtime directory.
 // Unlike app data and server state, a lock's location must not change when a
 // shell and a service use different XDG variables for the same home.
-fn controllers_dir(_home: &Path) -> Result<PathBuf> {
+fn controllers_dir() -> Result<PathBuf> {
+    if let Some(root) = data_root()? {
+        return Ok(root.join("controllers"));
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let root = _home.join(".local/state");
+    let root = std::env::home_dir()
+        .context("missing user home for device lock")?
+        .join(".local/state");
     #[cfg(any(windows, target_os = "macos"))]
     let root = directories::BaseDirs::new()
         .context("missing user state directory for device lock")?
@@ -144,40 +157,8 @@ impl super::Controller {
 }
 
 impl Lease {
-    pub fn acquire(target: &Target) -> Result<Self> {
-        // Use the same home lookup as older releases for their lock namespace.
-        let home = std::env::home_dir()
-            .filter(|home| home.is_absolute())
-            .context("missing absolute user home for device lock")?;
-        Self::acquire_at(
-            &controllers_dir(&home)?,
-            &home.join(".meowlights"),
-            &target.uid,
-        )
-    }
-
-    fn acquire_at(dir: &Path, legacy_dir: &Path, uid: &str) -> Result<Self> {
-        private_dir(dir)?;
-        let key = format!("{:x}.lock", Sha256::digest(uid.as_bytes()));
-        let current = LockedFile::acquire(&dir.join(&key))?;
-        // Keep both locks for the entire lease. If the legacy directory exists,
-        // even a controller not yet used by the old binary needs a guard there.
-        // Never create the legacy directory: stop/disable older binaries before
-        // upgrading a home with no existing guard namespace.
-        let legacy = match fs::symlink_metadata(legacy_dir) {
-            Ok(_) => Some(LockedFile::acquire(&legacy_dir.join(key))?),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(err).context("cannot check legacy controller lock directory"),
-        };
-        Ok(Self { current, legacy })
-    }
-
     pub fn clear(&mut self) -> Result<()> {
-        self.current.replace(b"")?;
-        if let Some(legacy) = &mut self.legacy {
-            legacy.replace(b"")?;
-        }
-        Ok(())
+        self.replace(b"")
     }
 
     pub fn issue(&mut self, binding: &str) -> Result<String> {
@@ -188,21 +169,14 @@ impl Lease {
             binding: binding.to_owned(),
             ticket: ticket.clone(),
             created: now()?,
-            legacy: self.legacy.is_some(),
         };
-        if let Some(legacy) = &mut self.legacy {
-            // Legacy owners clear this file before takeover or re-planning. An
-            // invalid JSON marker detects that intervention without being mistaken
-            // for an approval by an older binary.
-            legacy.replace(legacy_marker(&ticket).as_bytes())?;
-        }
-        self.current.replace(&serde_json::to_vec(&record)?)?;
+        self.replace(&serde_json::to_vec(&record)?)?;
         Ok(ticket)
     }
 
     pub fn consume(&mut self, ticket: &str, binding: &str) -> Result<()> {
-        let pending: Pending = serde_json::from_slice(&self.current.read_record()?)
-            .context("no pending plan; re-plan")?;
+        let pending: Pending =
+            serde_json::from_slice(&self.read_record()?).context("no pending plan; re-plan")?;
         ensure!(
             pending.ticket == ticket
                 && pending.binding == binding
@@ -210,14 +184,6 @@ impl Lease {
                     .checked_sub(pending.created)
                     .is_some_and(|age| age < 600),
             "approval expired or plan changed; re-plan"
-        );
-        ensure!(
-            self.legacy.is_some() == pending.legacy
-                && match &mut self.legacy {
-                    Some(legacy) => legacy.read_record()? == legacy_marker(ticket).as_bytes(),
-                    None => true,
-                },
-            "legacy controller state changed; re-plan"
         );
         self.clear()
     }
@@ -241,13 +207,7 @@ mod tests {
         }
 
         fn acquire(&self) -> Result<Lease> {
-            Lease::acquire_at(&self.0.join("native"), &self.0.join(".meowlights"), "TEST")
-        }
-
-        fn legacy(&self) -> Result<PathBuf> {
-            let dir = self.0.join(".meowlights");
-            fs::create_dir(&dir)?;
-            Ok(dir.join(format!("{:x}.lock", Sha256::digest(b"TEST"))))
+            Lease::acquire_at(&self.0.join("controllers"), "TEST")
         }
     }
 
@@ -258,48 +218,45 @@ mod tests {
     }
 
     #[test]
-    fn existing_legacy_namespace_conflicts_in_both_directions() -> Result<()> {
-        let home = Fixture::new()?;
-        let legacy = home.legacy()?;
-        let mut old = LockedFile::acquire(&legacy)?;
-        old.replace(b"old pending")?;
-        assert!(home.acquire().err().unwrap().to_string().contains("busy"));
-        assert_eq!(old.read_record()?, b"old pending");
-        drop(old);
-        fs::remove_file(&legacy)?;
-        let new = home.acquire()?;
-        assert!(legacy.is_file());
-        assert!(LockedFile::acquire(&legacy).is_err());
-        assert!(home.acquire().is_err());
+    fn exclusive_per_uid_and_unlocks_even_with_a_retained_handle() -> Result<()> {
+        let dir = Fixture::new()?;
+        let mut held = dir.acquire()?;
+        held.replace(b"pending")?;
+        assert!(dir.acquire().err().unwrap().to_string().contains("busy"));
+        assert_eq!(held.read_record()?, b"pending");
+        assert!(Lease::acquire_at(&dir.0.join("controllers"), "OTHER").is_ok());
         // On Unix a retained duplicate could keep a flock held on guard drop.
-        let _retained = new.current.0.try_clone()?;
-        drop(new);
-        assert!(home.acquire().is_ok());
-        assert!(LockedFile::acquire(&legacy).is_ok());
+        let _retained = held.0.try_clone()?;
+        drop(held);
+        assert_eq!(dir.acquire()?.read_record()?, b"pending");
         Ok(())
     }
 
     #[test]
-    fn plans_are_one_shot_across_legacy_owners_and_namespace_changes() -> Result<()> {
-        let home = Fixture::new()?;
-        let old_location = home.0.join(".meowlights");
-        let future_legacy = home.acquire()?.issue("binding")?;
-        assert!(!old_location.exists());
-        let legacy = home.legacy()?;
-        assert!(home.acquire()?.consume(&future_legacy, "binding").is_err());
+    fn plans_are_bound_and_one_shot_or_invalidated_by_takeover() -> Result<()> {
+        let dir = Fixture::new()?;
+        let interrupted = dir.acquire()?.issue("binding")?;
+        dir.acquire()?.clear()?;
+        assert!(dir.acquire()?.consume(&interrupted, "binding").is_err());
 
-        let interrupted = home.acquire()?.issue("binding")?;
-        let mut old = LockedFile::acquire(&legacy)?;
-        let marker = old.read_record()?;
-        assert!(serde_json::from_slice::<Pending>(&marker).is_err());
-        assert_ne!(marker, interrupted.as_bytes());
-        old.replace(b"")?;
-        drop(old);
-        assert!(home.acquire()?.consume(&interrupted, "binding").is_err());
+        let fresh = dir.acquire()?.issue("binding")?;
+        assert!(dir.acquire()?.consume(&fresh, "changed").is_err());
+        dir.acquire()?.consume(&fresh, "binding")?;
+        assert!(dir.acquire()?.consume(&fresh, "binding").is_err());
+        Ok(())
+    }
 
-        let fresh = home.acquire()?.issue("binding")?;
-        home.acquire()?.consume(&fresh, "binding")?;
-        assert!(home.acquire()?.consume(&fresh, "binding").is_err());
+    #[test]
+    fn pending_plans_from_before_the_upgrade_require_replanning() -> Result<()> {
+        let dir = Fixture::new()?;
+        let mut lease = dir.acquire()?;
+        let mut pending =
+            serde_json::json!({"binding": "binding", "ticket": "old", "created": now()?});
+        lease.replace(&serde_json::to_vec(&pending)?)?;
+        assert!(lease.consume("old", "binding").is_err());
+        pending["legacy"] = false.into();
+        lease.replace(&serde_json::to_vec(&pending)?)?;
+        assert!(lease.consume("old", "binding").is_err());
         Ok(())
     }
 

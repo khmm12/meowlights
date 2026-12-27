@@ -7,6 +7,7 @@ ARG BINARY_DIR=target/release
 COPY ${BINARY_DIR}/meowlights /usr/local/bin/meowlights
 COPY LICENSE NOTICE.md ./
 COPY examples/winter.meow.json examples/winter.meow.json
+ENV MEOWLIGHTS_DATA_DIR=/data
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/meowlights"]
-CMD ["server", "run", "--state", "/data/state"]
+CMD ["server", "run"]

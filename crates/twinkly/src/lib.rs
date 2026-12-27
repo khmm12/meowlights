@@ -2,6 +2,7 @@
 mod control;
 pub mod discovery;
 mod lease;
+pub use lease::data_root;
 pub mod library;
 use anyhow::{Result, ensure};
 use control::Control;

@@ -3,7 +3,6 @@ use super::Service;
 use anyhow::Result;
 use std::{
     fmt::Write as _,
-    io::Write as _,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -156,19 +155,5 @@ impl Service {
             s.totals.failures.load(Relaxed)
         );
         Ok(out)
-    }
-    pub(super) fn write_metrics(&self) -> Result<()> {
-        if let Some(dir) = &self.metrics_dir {
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            tmp.write_all(self.metrics()?.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tmp.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-            }
-            tmp.persist(dir.join("meowlights.prom"))?;
-        }
-        Ok(())
     }
 }

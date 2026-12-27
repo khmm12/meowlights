@@ -12,8 +12,7 @@ fn settings(dir: &Path) -> Settings {
         allow_show: vec![],
         follow_playlist: false,
         fps: 12,
-        metrics_dir: None,
-        metrics_peer: None,
+        metrics: false,
     }
 }
 
@@ -109,7 +108,7 @@ fn rig_requires_explicit_distinct_metric_safe_names() {
 fn shutdown_rejects_play_even_when_monitor_skipped_busy_output() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
-    auth::init(&state, "127.0.0.1:7491".parse()?)?;
+    auth::init(&state, "127.0.0.1:7491".parse()?, None, false)?;
     let invite = tmp.path().join("invite");
     auth::invite(&state, Role::Operator, &invite)?;
     let cred: meowlights_protocol::Credential = serde_json::from_slice(&fs::read(invite)?)?;

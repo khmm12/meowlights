@@ -95,9 +95,9 @@ def run(root):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    for ip in ["0.0.0.0", "8.8.8.8"]:
+    for ip in ["224.0.0.1", "255.255.255.255"]:
         admin("init", "--listen", f"{ip}:{port}", bad=True)
-    admin("init", "--listen", f"127.0.0.1:{port}")
+    admin("init", "--listen", f"127.0.0.1:{port}", "--tls")
     sample = "examples/winter.meow.json"
     rev = cli("project", sample)["revision"]
     with sp.Popen(
@@ -109,10 +109,7 @@ def run(root):
             state,
             "--allow",
             sample,
-            "--metrics-dir",
-            root,
-            "--metrics-peer",
-            "127.0.0.1",
+            "--metrics",
         ],
         stderr=sp.PIPE,
         stdout=sp.PIPE,
@@ -120,12 +117,12 @@ def run(root):
     ) as server:
         try:
             assert server.stderr is not None
-            assert "listening" in server.stderr.readline()
+            line = server.stderr.readline()
+            assert line.startswith(("listening http://", "listening https://")), line
             assert admin("health")["ok"]
-            assert "meowlights_live 0" in (root / "meowlights.prom").read_text()
             # A different (even equally local) issuer must never be accepted.
             other = root / "other"
-            cli("server", "init", "--state", other, "--listen", f"127.0.0.1:{port}")
+            cli("server", "init", "--state", other, "--listen", f"127.0.0.1:{port}", "--tls")
             other_cert = json.loads((other / "endpoint.json").read_text())["certificate"]
             invite = root / "race.invite"
             admin("invite", "-o", invite)
@@ -205,6 +202,7 @@ def run(root):
                 )
 
             m = metrics()
+            assert m["meowlights_live"] == "0"
             assert int(m["meowlights_frames_total"]) > 0 and m["meowlights_playing"] == "1"
             assert (
                 m["meowlights_approved"] == "1" and m["meowlights_library_revisions"] == "2"
@@ -296,7 +294,8 @@ def run(root):
         ) as server:
             try:
                 assert server.stderr is not None
-                assert "listening" in server.stderr.readline()
+                line = server.stderr.readline()
+                assert line.startswith(("listening http://", "listening https://")), line
                 profile = json.loads((root / "reader").read_bytes())
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 ctx.load_verify_locations(

@@ -55,7 +55,7 @@ server:
   listen: "{listen}"
   fps: {FPS}
   read_only: false
-  metrics: {{enabled: false}}
+  metrics: false
 devices:
   fir:
     uid: fixture
@@ -229,9 +229,10 @@ def local(cli, path):
 
 def connected(cli, path):
     opts = ("--config", path)
-    cli.admin("init", *opts)
+    cli.admin("init", *opts, "--tls")
     cli.admin("run", *opts, "--manage-devices", bad=True)
     cli.admin("run", *opts, "--fps", "24", bad=True)
+    cli.admin("run", *opts, "--metrics", bad=True)
 
     def config(action, *args, bad=False):
         return cli.run("config", action, "--profile", cli.profile, *args, bad=bad)
@@ -252,7 +253,7 @@ def connected(cli, path):
         assert path.read_bytes() == before
         print("PASS empty registry, operator vs reader, --read-only and disabled TLS metrics")
 
-    path.write_text(path.read_text().replace("enabled: false", "enabled: true"))
+    path.write_text(path.read_text().replace("metrics: false", "metrics: true"))
     with controller(cli.root, "success") as (s, pin):
         with broadcast(pin) as fixture:
             # Local enrollment and YAML use different names for the same UID.

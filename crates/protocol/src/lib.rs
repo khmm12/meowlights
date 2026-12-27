@@ -6,17 +6,42 @@ use std::net::SocketAddrV4;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
-    pub listen: SocketAddrV4,
-    pub certificate: String,
+    /// Address dialed by clients. Never a wildcard.
+    #[serde(rename = "listen")]
+    pub address: SocketAddrV4,
+    /// Explicit null selects HTTP. A missing pin must not select plaintext.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub certificate: Option<String>,
 }
-pub fn check_private(addr: SocketAddrV4) -> Result<()> {
-    let ip = addr.ip();
+impl Endpoint {
+    pub fn validate(&self) -> Result<()> {
+        check_bind(self.address)?;
+        ensure!(
+            !self.address.ip().is_unspecified(),
+            "expected a concrete client endpoint"
+        );
+        ensure!(
+            self.certificate.as_ref().is_none_or(|c| !c.is_empty()),
+            "empty certificate"
+        );
+        Ok(())
+    }
+    pub fn scheme(&self) -> &'static str {
+        if self.certificate.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+    pub fn url(&self) -> String {
+        format!("{}://{}", self.scheme(), self.address)
+    }
+}
+
+pub fn check_bind(addr: SocketAddrV4) -> Result<()> {
     ensure!(
-        addr.port() != 0
-            && (ip.is_loopback()
-                || ip.is_private()
-                || matches!(ip.octets(), [100, 64..=127, _, _])),
-        "expected a loopback, private or tailnet IPv4 address and fixed port"
+        addr.port() != 0 && !addr.ip().is_multicast() && !addr.ip().is_broadcast(),
+        "expected a unicast or wildcard IPv4 address and fixed port"
     );
     Ok(())
 }

@@ -11,7 +11,7 @@ Run in the unpacked kit. FFmpeg is only needed for video. Use `--map FILE` for s
 ./meowlights config render --config meowlights.yaml --playlist winter --preview gold.mp4
 ```
 
-Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the HTTPS address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
+Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the bind address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
 
 ## Use a recorded clip
 
@@ -48,11 +48,12 @@ Only enroll a controller with no other owner. Start with a **new** private state
 ./meowlights server run --config meowlights.yaml --state ./lights-state
 ```
 
-- Use a private, fixed IPv4:port for `server.listen` (default `127.0.0.1:7491`). A different pinned endpoint requires matching TLS state, not an automatic re-pair. `server.metrics.enabled: true` enables HTTPS `GET /metrics` on that socket, loopback only unless `server.metrics.peer` names one exact private collector IP. Restrict access with a firewall. The textfile exporter is independent.
+- `server.listen` is a local IPv4 address and fixed port, e.g. `0.0.0.0:7491` for all interfaces. Default: `127.0.0.1:7491`. For remote clients set a concrete `--endpoint` at initialization. HTTP sends tokens in cleartext; `--tls` enables HTTPS. See [server setup](server.md).
+- `server.metrics: true` exposes unauthenticated `GET /metrics` on the same port. Off by default. Restrict access with a firewall.
 - `devices.fir.uid` selects an enrollment by UID, not IP. Unmatched devices appear under `config.needs_enrollment` in status. With `follow_playlist: false`, use [manual controls](server.md). `true` grants automatic takeover only after OFF → stable playlist. A shared `sync` name requires at least two equal-duration tracks; it shares phase, not power.
 - The watcher prepares changes before retiring idle outputs. A busy session stays on its current immutable frames. `config.pending` lists delayed replacements, `targets[].approved` shows active revisions. A bad edit sets `reload_failed` and leaves the previous configuration running. Review and restart for listener, metrics, FPS, write policy, group membership, UID swaps between outputs or executable asset changes with automatic playback enabled (`restart_required`). Startup trusts the local tree; keep writers trusted. Editing a shared playlist affects all its devices.
 
-## Edit the same files via CLI, HTTPS or MCP
+## Edit the same files via CLI, HTTP(S) or MCP
 
 `server.read_only` defaults to true. External editor changes are still watched. Set it to false locally and restart to enable write-back. `--read-only` locks the process. A server observing a switch back to read-only denies writes until restart. This controls configuration only, not library uploads, playback or private state.
 
@@ -64,7 +65,7 @@ Pair an [operator](server.md) and substitute the latest `revision` after **each*
 ./meowlights config assign --profile home.meow-profile --id fir --playlist winter --if-revision NEW_REV
 ```
 
-Connected operator MCP: `get_config`, `assign_playlist`, `set_scene_transition` (zero-based `scene_index`, flat `kind`, optional `duration` and `feather`, `if_revision`). HTTPS `POST /v1/config` accepts `{"action":"get"}`, `{"action":"assign","id":"fir","playlist":"winter","if_revision":"REV"}` or:
+Connected operator MCP: `get_config`, `assign_playlist`, `set_scene_transition` (zero-based `scene_index`, flat `kind`, optional `duration` and `feather`, `if_revision`). HTTP(S) `POST /v1/config` accepts `{"action":"get"}`, `{"action":"assign","id":"fir","playlist":"winter","if_revision":"REV"}` or:
 
 ```json
 {"action":"set_scene_transition","playlist":"winter","scene_index":1,"transition":{"type":"gilded","duration":"1500ms"},"if_revision":"REV"}

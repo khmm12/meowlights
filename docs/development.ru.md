@@ -14,9 +14,9 @@ cargo build --release --locked
 
 ## Как устроен проект
 
-`crates/cli` собирает единственный бинарник `meowlights`. Путь команды `server run`: `crates/cli/src/server.rs` → `crates/server/src/startup.rs` (запуск HTTPS и фоновых задач) → `http.rs` (маршруты и проверка прав). Внутри `server` модуль `managed` применяет изменения конфигурации, а `sessions` управляет сеансами на каждом выходе. С контроллерами общается `twinkly`.
+`crates/cli` собирает единственный бинарник `meowlights`. Путь команды `server run`: `crates/cli/src/server.rs` → `crates/server/src/startup.rs` (запуск HTTP(S) и фоновых задач) → `http.rs` (маршруты и проверка прав). Внутри `server` модуль `managed` применяет изменения конфигурации, а `sessions` управляет сеансами на каждом выходе. С контроллерами общается `twinkly`.
 
-- `protocol` описывает общие запросы и роли. `client` вызывает приватный API по HTTPS. Его используют и `cli`, и `mcp`. Самому MCP не нужны серверный код и драйвер гирлянды.
+- `protocol` описывает общие запросы и роли. `client` вызывает приватный API по HTTP(S). Его используют и `cli`, и `mcp`. Самому MCP не нужны серверный код и драйвер гирлянды.
 - `config` читает, проверяет и правит YAML без сети, превращает плейлисты в переносимые проекты `studio`. В `studio` также живут общий для CLI и MCP рендер и превью.
 - `player` рассчитывает время и смешивает сцены без доступа к устройствам. `core` отвечает за геометрию и исполнение Lua/WASM, `sdk` — за интерфейс для авторов модулей на Rust.
 
@@ -34,6 +34,7 @@ python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/follow.py target/release/meowlights
+unshare -Urn sh -ec 'ip link set lo up; python3 tests/transport.py target/release/meowlights'
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/connected.py target/release/meowlights

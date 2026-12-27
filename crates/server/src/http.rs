@@ -1,28 +1,30 @@
-//! HTTPS routes, authorization and request dispatch.
+//! HTTP(S) routes, authorization and request dispatch.
 use crate::{Service, auth, managed::ConfigError};
 use anyhow::Result;
 use axum::{
     Router,
     body::to_bytes,
-    extract::{ConnectInfo, Path as Route, Request, State},
+    extract::{Path as Route, Request, State},
     http::{StatusCode as Code, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use meowlights_protocol::{Play, Pull, Role, Stop, check_private};
+use meowlights_protocol::{Play, Pull, Role, Stop};
 use meowlights_studio::Project;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    net::SocketAddr,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-pub(super) fn router(service: Arc<Service>) -> Router {
-    Router::new()
+pub(super) fn router(service: Arc<Service>, metrics: bool) -> Router {
+    let mut router = Router::new();
+    if metrics {
+        router = router.route("/metrics", get(scrape));
+    }
+    router
         .route("/healthz", get(|| async { Code::NO_CONTENT }))
-        .route("/metrics", get(scrape))
         .route("/v1/{action}", post(request))
         .route("/v1/targets/{id}/{action}", post(request))
         .with_state(service)
@@ -144,14 +146,9 @@ struct RouteParams {
 }
 async fn request(
     State(s): State<Arc<Service>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Route(RouteParams { id, action }): Route<RouteParams>,
     req: Request,
 ) -> Result<Response, Code> {
-    let SocketAddr::V4(addr) = peer else {
-        return Err(Code::FORBIDDEN);
-    };
-    check_private(addr).map_err(|_| Code::FORBIDDEN)?;
     let auth = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -204,16 +201,7 @@ async fn request(
         .into_response())
 }
 
-async fn scrape(
-    State(s): State<Arc<Service>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> Result<Response, Code> {
-    let Some(allowed) = s.metrics_peer else {
-        return Err(Code::NOT_FOUND);
-    };
-    if peer.ip() != allowed {
-        return Err(Code::FORBIDDEN);
-    }
+async fn scrape(State(s): State<Arc<Service>>) -> Result<Response, Code> {
     let permit = s
         .limit
         .clone()
