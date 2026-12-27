@@ -58,7 +58,7 @@ Only enroll a controller with no other owner. Start with a **new** private state
 
 ### Choose an automatic playback policy
 
-With neither policy enabled, use [manual controls](server.md). `follow_playlist: true` still takes over only after `off` → stable `playlist`. In 0.12.0, opt into [following the controller's `rt` mode](server.md#follow_rt) in `meowlights.yaml`:
+With neither policy enabled, use [manual controls](server.md). `follow_playlist: true` still takes over only after `off` → stable `playlist`. Since 0.12.0, opt into [following the controller's `rt` mode](server.md#follow_rt) in `meowlights.yaml`:
 
 ```yaml
 devices:

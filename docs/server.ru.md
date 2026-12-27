@@ -147,7 +147,7 @@ data:
 В серверном образе есть «Зима», но нет FFmpeg и компилятора. Запускай на Linux от обычного пользователя. В примере используется сеть хоста, чтобы обойтись без публикации порта. Здесь сервер доступен **только на 127.0.0.1:7491**. Не пробрасывай порт. При повторном запуске пропусти `init`. Для установки без реестра скачай `meowlights-<version>-docker-linux.tar` из релиза. Это OCI-архив для обеих архитектур. В Docker с хранилищем containerd выполни `docker load -i ФАЙЛ`.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.12.0
+image=ghcr.io/khmm12/meowlights:0.13.0
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \
