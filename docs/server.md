@@ -31,11 +31,19 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 - `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
-- `operator` also gets `play_project` and `stop_player`. In static mode the server pre-renders trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup (repeatable, up to 32 cycles / 128 MiB). Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
+- `operator` also gets `play_project` and `stop_player`. In static mode the server approves trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup; both flags are repeatable, up to 32 approvals total. Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
 
 **Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. In single-player mode `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the [transport limitations](playback.md). Ctrl+C attempts restoration; check the controller on failure.
 
 **Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
+
+## Streaming playback
+
+In every server mode, approval keeps an immutable snapshot of the score and assets. It briefly tests each effect and transition and fully validates recorded clips; it does not render the whole loop. `approved` entries report `streaming: true`, `prefetch_frames`, `format`, `frames`, `fps`, `seconds` and projected `wire_bytes`, plus the map and applicable source identifiers. They omit `wire_sha256` and loop analysis. Use [offline rendering](playback.md) for a full check and frame hash.
+
+A background worker fills a bounded frame buffer; it does not talk to the device. The sender follows the playback clock, repeats the last good frame on underrun and discards stale frames instead of falling behind. Playback can exceed 64 MiB in projected frame bytes: the shared 128 MiB approval budget counts assets and buffers, not full cycles. The duration limit is unchanged. The default prefetch is 2 seconds in all modes; override it with [`server.prefetch`](config.md#connect-an-installation) in YAML mode.
+
+The server logs and counts runtime errors. If a transition fails, it tries the incoming scene without the transition. If a scene fails, the next working scene fills its remaining time without shifting the rest of the show. The failed scene stays disabled for the session. Playback ends if no scene can render.
 
 ## Find lights and assign a playlist
 
@@ -69,7 +77,7 @@ Use the [named playback commands](#multiple-devices-one-library) below. Add `--f
 
 **Trust and state.** `--manage-devices` replaces static flags such as `--rig` and `--allow`. Only enable it if you trust **every operator** to enroll devices and approve published revisions. Connected operators use `discover_devices`, `add_device`, `list_devices`, `refresh_device` and `assign_playlist` over MCP. Reconnect to load newly added geometry. Remote clients cannot provide a filesystem path or direct discovery at an arbitrary IP.
 
-The private `devices.json` in server state stores pins, layouts, assignments and the last managed server's `--fps` (initially 30). Local assignments use that rate to check the shared 128 MiB playback limit. The CLI and server replace the file atomically. The server checks for changes every second. A running session keeps its old show until it ends. A busy controller stays `pending` without blocking unrelated devices; check `device list --profile PROFILE` and `status` for the new approval and instance. Bad edits do not replace a working show. For synchronized tracks use the static `--rig` mode instead.
+The private `devices.json` in server state stores pins, layouts, assignments and the last managed server's `--fps` (initially 30). Local assignments use that rate to check the memory budget for assets and buffers. The CLI and server replace the file atomically. The server checks for changes every second. A running session keeps its old show until it ends. A busy controller stays `pending` without blocking unrelated devices; check `device list --profile PROFILE` and `status` for the new approval and instance. Bad edits do not replace a working show. For synchronized tracks use the static `--rig` mode instead.
 
 ### Where state lives
 
@@ -79,7 +87,7 @@ Set `MEOWLIGHTS_DATA_DIR` to an absolute installation root for server `state/` a
 
 ## Local shows and automatic playback
 
-`--allow-show show.json` reads a trusted [file score](playback.md) and its local assets **once**, not on each loop. In `status`, find `source: "local_show"`; its `revision` is the offline `score_sha256`. Compare `wire_sha256` and fps with `show` on the same map. Edits take effect only after a restart. No client can supply a server path. A local score is not a downloadable project.
+`--allow-show show.json` reads a trusted [file score](playback.md) and its local assets **once**, not on each loop. In `status`, find `source: "local_show"`; its `revision` is the offline `score_sha256`. Check that identifier, fps and the target geometry against your offline review. Compare `map_sha256` only for identical map encodings. Edits take effect only after a restart. No client can supply a server path. A local score is not a downloadable project.
 
 **The following command can drive real lights.** Stop every other player first. Use a private device pin and the original map. The controller lock directory must be writable. Mount the trusted files read-only, separate from writable server state.
 
@@ -130,7 +138,7 @@ The first two commands below work with any role. The last two require an **opera
 ```
 
 - `--rig` replaces the single-output flags. Trust this local JSON like a startup script, not a shared project. Relative paths resolve from its directory. Set `version: 1` and 1–32 `targets` with distinct `id` values matching `[a-z][a-z0-9_-]{0,31}`. Each has optional `map` (default: virtual fir), `allow` (project paths) and `allow_show` (score paths). The approval budget and `--fps` are server-wide.
-- Omit `sync` for independent playback. Use the same `sync` name (same syntax as IDs) on two or more outputs with exactly one approved cycle each and the same duration. The first active track starts a shared clock; late arrivals join in phase. The last exit resets it. This aligns frame selection, not network delivery. Starting one track **never** starts its peers.
+- Omit `sync` for independent playback. Use the same `sync` name (same syntax as IDs) on two or more outputs with exactly one approved cycle each and the same duration. The first active track starts a shared clock; late arrivals render at its current phase without replaying earlier frames. Use [stateless effects](effects.md) for consistent output when joining or skipping slots. The last exit resets the clock. This aligns frame selection, not network delivery. Starting one track **never** starts its peers.
 - **Real lights:** a `device` pin path requires the actual saved map and approval. Never reuse a controller or its endpoints. `follow_playlist: true` enables the policy above for that output alone. Check `live`, not `target.simulated`: a supplied map does not enable hardware.
 - Roles cover **all** outputs. The library is shared; approvals, sessions and instance IDs are not. In one connected MCP process call `list_targets`, then pass `target` for layout, rendering and control. `player_status` without a target lists all players. Prometheus adds a `target` label to player metrics; library size and snapshot time remain global.
 
@@ -158,5 +166,12 @@ In another terminal use `./meowlights server health --state lights-data/state` w
 On upgrade, replace the old `metrics: {enabled: true, peer: ...}` mapping with `metrics: true`. The `--metrics-peer` and `--metrics-dir` options are gone. Scrape the server directly and remove the old textfile from node_exporter.
 
 `meowlights_following` indicates automatic playback policy, not an active stream. `meowlights_live` means a device was configured, not that it is connected. `rate(meowlights_frames_total[2m])` counts completed frame callbacks, including simulation, not UDP delivery. Compare with `meowlights_target_fps` during playback and inspect `meowlights_skipped_frames_total` and `meowlights_playback_failures_total`. Counters reset on process restart.
+
+Streaming metrics carry a `target` label:
+
+- `meowlights_buffer_fill_ratio`: frame buffer occupancy, from 0 to 1.
+- `meowlights_buffer_underruns_total`: playback slots that had no fresh frame ready.
+- `meowlights_render_duration_seconds`: time to render the last frame, not an average.
+- `meowlights_render_errors_total`: runtime render errors, including those recovered by skipping a scene.
 
 The per-target `meowlights_reauthentications_total` counter counts verified replacement logins during playback and idle monitoring, excluding the first login on each connection. A single token expiry after a successful idle check is normally silent. Failed renewals and expiries during playlist stabilization are logged.

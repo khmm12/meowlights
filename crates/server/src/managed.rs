@@ -4,7 +4,7 @@ use super::{Deck, Output, Player, Service, Workspace, auth};
 use crate::devices::{self, Device, Edit, Registry};
 use anyhow::{Context, Result, ensure};
 use meowlights_protocol::DeviceCommand as Command;
-use meowlights_studio::{Target, bounded, digest};
+use meowlights_studio::{Prepared, Target, bounded, digest};
 use meowlights_twinkly::{Controller, discovery::Options};
 use serde_json::{Value, json};
 use std::{
@@ -64,14 +64,7 @@ impl Managed {
                 Some(e) if &e.config == config => e.clone(),
                 _ => Entry::build(svc, id, config)?,
             };
-            let size: usize = entry
-                .output
-                .deck
-                .approved
-                .values()
-                .map(|r| r.data.len())
-                .sum();
-            devices::charge(&mut budget, size)?;
+            devices::charge(&mut budget, entry.bytes())?;
             next.insert(id.clone(), entry);
         }
         Ok(next)
@@ -157,6 +150,20 @@ impl Managed {
         self.apply(svc, &desired.entries);
         Ok(())
     }
+    // Busy outputs may retain older approvals during reconciliation. Budget
+    // the actual active mix too, not just each complete desired installation.
+    fn fits_replacements<'a>(
+        &self,
+        replacements: impl Iterator<Item = (&'a String, &'a Entry)> + Clone,
+    ) -> bool {
+        let running = self.running.read().unwrap();
+        let retained = running
+            .iter()
+            .filter(|(id, _)| !replacements.clone().any(|(new_id, _)| new_id == *id))
+            .map(|(_, entry)| entry.bytes())
+            .sum::<usize>();
+        retained + replacements.map(|(_, entry)| entry.bytes()).sum::<usize>() <= devices::BUDGET
+    }
     fn apply(&self, svc: &Service, next: &Entries) {
         let current = self.running.read().unwrap().clone();
         let groups: std::collections::BTreeSet<_> = current
@@ -165,7 +172,12 @@ impl Managed {
             .filter_map(|e| e.output.sync.as_deref())
             .collect();
         for group in groups {
-            self.apply_group(svc, group, &current, next);
+            let replacements = next
+                .iter()
+                .filter(|(_, entry)| entry.output.sync.as_deref() == Some(group));
+            if self.fits_replacements(replacements) {
+                self.apply_group(svc, group, &current, next);
+            }
         }
         for (id, old) in &current {
             if old.output.sync.is_none() && !next.contains_key(id) {
@@ -185,6 +197,9 @@ impl Managed {
                 if let Ok(mut player) = entry.output.player.try_lock() {
                     player.drain(false);
                 }
+                continue;
+            }
+            if !self.fits_replacements(std::iter::once((id, entry))) {
                 continue;
             }
             // Do not admit a second name for the same controller while its
@@ -239,6 +254,15 @@ impl Managed {
     }
 }
 impl Entry {
+    fn bytes(&self) -> usize {
+        self.output
+            .deck
+            .approved
+            .values()
+            .map(Prepared::bytes)
+            .sum()
+    }
+
     fn start_follower(
         &self,
         owner: Option<Controller>,
@@ -267,7 +291,7 @@ impl Entry {
         let geometry = config.geometry()?;
         let target = Target::from_capture(&geometry, false)?;
         let library = Workspace::open(&svc.state.join("library"), target)?;
-        let render = config.render(&library, svc.fps)?;
+        let prepared = config.prepare(&library, svc.fps)?;
         let deck = Deck {
             sync: None,
             follow: config
@@ -278,22 +302,22 @@ impl Entry {
             device: Some(config.pin()?),
             instance: auth::random()?,
         };
-        Self::freeze(id, config, geometry, deck, render, None)
+        Self::freeze(id, config, geometry, deck, prepared, None)
     }
     fn freeze(
         id: &str,
         config: &Device,
         geometry: Vec<u8>,
         mut deck: Deck,
-        render: Option<meowlights_studio::Render>,
+        prepared: Option<Prepared>,
         sync: Option<String>,
     ) -> Result<Self> {
-        if let Some(render) = render {
-            let revision = render.info["revision"]
+        if let Some(prepared) = prepared {
+            let revision = prepared.info["revision"]
                 .as_str()
                 .context("missing revision")?
                 .to_owned();
-            deck.approved.insert(revision, render);
+            deck.approved.insert(revision, prepared);
         }
         let output = Arc::new(Output {
             id: Some(id.to_owned()),

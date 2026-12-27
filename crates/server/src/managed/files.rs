@@ -151,8 +151,8 @@ impl Managed {
                     let geometry = device.geometry()?;
                     let target = Target::from_capture(&geometry, false)?;
                     let library = Workspace::open(&svc.state.join("library"), target)?;
-                    let render = track
-                        .map(|t| t.render(&library.target, svc.fps))
+                    let prepared = track
+                        .map(|t| t.prepare(&library.target, svc.fps, config.root.server.prefetch))
                         .transpose()
                         .with_context(|| format!("devices.{id}"))?;
                     let sync = b
@@ -167,12 +167,10 @@ impl Managed {
                         sync,
                         instance: auth::random()?,
                     };
-                    Entry::freeze(id, &device, geometry, deck, render, b.sync.clone())?
+                    Entry::freeze(id, &device, geometry, deck, prepared, b.sync.clone())?
                 }
             };
-            for show in entry.output.deck.approved.values() {
-                devices::charge(&mut remaining, show.data.len())?;
-            }
+            devices::charge(&mut remaining, entry.bytes())?;
             next.insert(id.clone(), entry);
         }
         // A member's clock and its output must be reused or replaced together.
@@ -200,7 +198,7 @@ impl Managed {
                 }
             }
         }
-        config.rehearse(&rehearsed)?;
+        config.smoke_test_unassigned(&rehearsed)?;
         Ok(next)
     }
     fn report_files(&self, files: &Files, desired: &Desired) {
@@ -335,4 +333,25 @@ impl Managed {
         reply["runtime"] = files.status();
         Ok(reply)
     }
+}
+
+#[test]
+fn prefetch_changes_require_restart_but_equivalent_durations_do_not() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("meowlights.yaml");
+    let write = |prefetch: &str| {
+        std::fs::write(
+            &path,
+            format!("version: 1\nserver: {{prefetch: {prefetch}}}\ndevices: {{}}\n"),
+        )
+    };
+    write("2s")?;
+    let files = Files::open(path.clone(), false)?;
+    write("2000ms")?;
+    files.policy(&Tree::read(&path)?)?;
+    assert_eq!(files.status()["restart_required"], false);
+    write("75ms")?;
+    assert!(files.policy(&Tree::read(&path)?).is_err());
+    assert_eq!(files.status()["restart_required"], true);
+    Ok(())
 }

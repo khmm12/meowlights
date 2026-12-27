@@ -10,7 +10,7 @@ from pathlib import Path
 from follow import CLI
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from rig import FPS, WAVE, studio_rig
+from rig import FPS, WAVE, request, studio_rig
 
 
 async def exercise(cli):
@@ -86,16 +86,15 @@ async def exercise(cli):
         await needs_target("preview_playlist", revision=draft, fps=FPS)
         # The added asset is unused by the playlist. Render the same draft on
         # both maps, comparing against independently rendered wire bytes.
+        project = ("project", cli.root / "fir.json", "--fps", str(FPS))
+        capture = cli.root / "fir.pinned.json"
+        capture.write_bytes(request(cli.profile, "targets/fir/geometry"))
+        offline = cli.run(*project, "--map", capture)
+        assert offline["revision"] == revision
+        assert offline["score_sha256"] == fir["approved"][0]["score_sha256"]
         expected = {
-            "fir": fir["approved"][0]["wire_sha256"],
-            "wall-2": cli.run(
-                "project",
-                cli.root / "fir.json",
-                "--map",
-                cli.root / "wall.map.json",
-                "--fps",
-                str(FPS),
-            )["wire_sha256"],
+            "fir": offline["wire_sha256"],
+            "wall-2": cli.run(*project, "--map", cli.root / "wall.map.json")["wire_sha256"],
         }
         assert expected["fir"] != expected["wall-2"]
         for name, digest in expected.items():

@@ -1,4 +1,7 @@
-//! Compile a complete, seekable cycle off the playback thread.
+//! Render a seekable offline cycle or sample a bounded streaming cursor.
+mod cursor;
+#[cfg(test)]
+mod cursor_tests;
 mod playback;
 mod recording;
 #[cfg(test)]
@@ -7,8 +10,10 @@ mod transition;
 #[cfg(test)]
 mod transition_tests;
 use anyhow::{Context, Result, ensure};
+pub use cursor::Cursor;
 use meowlights_core::{Layout, Renderer};
 pub use playback::{FrozenCycle, Stats, play, play_frozen, play_frozen_observed};
+pub use playback::{play_clock, slot_at};
 use recording::Recording;
 pub use recording::layout_fingerprint;
 use serde::{Deserialize, Serialize};
@@ -18,6 +23,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 pub use transition::TransitionAsset;
 use transition::{Blend, Transition};
@@ -132,10 +138,16 @@ impl Source<'_> {
 }
 
 /// The exact bytes hashed are the bytes compiled, even if a file is replaced.
+/// Clones share that immutable data.
+#[derive(Clone)]
 pub struct Snapshot {
-    score: FileScore,
-    assets: BTreeMap<PathBuf, Vec<u8>>,
+    data: Arc<ResolvedScore>,
     id: [u8; 32],
+}
+struct ResolvedScore {
+    score: FileScore,
+    assets: BTreeMap<PathBuf, Box<[u8]>>,
+    scene_ends: Vec<u64>,
 }
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     ensure!(
@@ -210,26 +222,108 @@ impl Snapshot {
                     budget -= bytes.len();
                     hash.update((bytes.len() as u64).to_le_bytes());
                     hash.update(&bytes);
-                    assets.insert(name.clone(), bytes);
+                    assets.insert(name.clone(), bytes.into_boxed_slice());
                 }
             }
         }
+        let scene_ends = score
+            .scenes
+            .iter()
+            .scan(0, |end, scene| {
+                *end += u64::from(scene.seconds);
+                Some(*end)
+            })
+            .collect();
         Ok(Self {
-            score,
-            assets,
+            data: Arc::new(ResolvedScore {
+                score,
+                assets,
+                scene_ends,
+            }),
             id: hash.finalize().into(),
         })
     }
+
+    pub fn seconds(&self) -> u64 {
+        *self.data.scene_ends.last().unwrap()
+    }
+
+    pub fn asset_bytes(&self) -> usize {
+        self.data.assets.values().map(|bytes| bytes.len()).sum()
+    }
+
+    pub fn scene_count(&self) -> usize {
+        self.data.score.scenes.len()
+    }
+
+    fn open_source<'a>(
+        &'a self,
+        map: &'a Layout,
+        i: usize,
+        layout: &mut Option<String>,
+        recording_checked: bool,
+    ) -> Result<Source<'a>> {
+        let s = &self.data.score.scenes[i];
+        let bytes = &self.data.assets[&s.file];
+        match (s.fps, &s.layout) {
+            (Some(rate), Some(expected)) => {
+                ensure!(
+                    layout.get_or_insert_with(|| layout_fingerprint(map)) == expected,
+                    "recording requires its exact layout: {}",
+                    s.file.display()
+                );
+                let check = if recording_checked {
+                    Ok(())
+                } else {
+                    Recording::validate(map, bytes)
+                };
+                check.map(|()| Source::Recording(Recording::from_validated(map, bytes, rate)))
+            }
+            _ => Renderer::from_asset(map, &s.file, bytes).map(|(r, _)| Source::Effect(r)),
+        }
+        .with_context(|| format!("load {}", s.file.display()))
+    }
+
+    fn fade_ns(&self, i: usize) -> u64 {
+        if self.scene_count() == 1 {
+            return 0;
+        }
+        let score = &self.data.score;
+        u64::from(score.scenes[i].fade_ms(score.fade_ms)) * 1_000_000
+    }
+
+    fn previous_scene(&self, i: usize) -> usize {
+        if i == 0 {
+            self.scene_count() - 1
+        } else {
+            i - 1
+        }
+    }
+
+    fn open_fade<'a>(&self, map: &'a Layout, i: usize, outgoing: Source<'a>) -> Result<Fade<'a>> {
+        let scenes = &self.data.score.scenes;
+        let prev = &scenes[self.previous_scene(i)];
+        let blend = match &scenes[i].transition {
+            Some(t) => t.open(map, &self.data.assets[&t.file])?,
+            None => Blend::Crossfade,
+        };
+        Ok(Fade {
+            outgoing,
+            blend,
+            scene: i,
+            duration_ns: self.fade_ns(i),
+            tail_ns: u64::from(prev.seconds) * 1_000_000_000,
+            seed: prev.seed,
+        })
+    }
+
     pub fn compile(&self, map: &Layout, fps: u32) -> Result<Cycle> {
         self.render(map, fps, || false)
     }
     pub fn render(&self, map: &Layout, fps: u32, cancel: impl Fn() -> bool) -> Result<Cycle> {
-        ensure!(
-            (1..=60).contains(&fps) && map.leds() <= 4096,
-            "expected 1..60 fps and at most 4096 LEDs"
-        );
-        let scenes = &self.score.scenes;
-        let seconds: u64 = scenes.iter().map(|s| u64::from(s.seconds)).sum();
+        check_format(map, fps)?;
+        let scenes = &self.data.score.scenes;
+        let seconds = self.seconds();
         let stride = map.leds() * 4;
         let bytes = seconds * u64::from(fps) * stride as u64;
         ensure!(
@@ -238,57 +332,33 @@ impl Snapshot {
         );
         let mut data = Vec::with_capacity(bytes as usize);
         let mut layout = None;
-        let mut open = |s: &FileScene| {
-            let bytes = &self.assets[&s.file];
-            match (s.fps, &s.layout) {
-                (Some(rate), Some(expected)) => {
-                    ensure!(
-                        layout.get_or_insert_with(|| layout_fingerprint(map)) == expected,
-                        "recording requires its exact layout: {}",
-                        s.file.display()
-                    );
-                    Recording::new(map, bytes, rate).map(Source::Recording)
-                }
-                _ => Renderer::from_asset(map, &s.file, bytes).map(|(r, _)| Source::Effect(r)),
-            }
-            .with_context(|| format!("load {}", s.file.display()))
-        };
         // Keep the outgoing source alive through its tail. Mix last -> first after
         // rendering the last dwell, so state is never reconstructed by seeking.
-        let blend = |i: usize, mut old: Source<'_>, frames: &mut [u8]| -> Result<()> {
-            let scene = &scenes[i];
-            let fade_ns = u64::from(scene.fade_ms(self.score.fade_ms)) * 1_000_000;
-            if fade_ns == 0 || scenes.len() == 1 {
+        let blend = |i: usize, old: Source<'_>, frames: &mut [u8]| -> Result<()> {
+            let fade_ns = self.fade_ns(i);
+            if fade_ns == 0 {
                 return Ok(());
             }
             ensure!(!cancel(), "render cancelled");
-            let prev = &scenes[(i + scenes.len() - 1) % scenes.len()];
-            let mut effect = match &scene.transition {
-                Some(t) => t.open(map, &self.assets[&t.file])?,
-                None => Blend::Crossfade,
-            };
+            let mut fade = self.open_fade(map, i, old)?;
             for (k, frame) in frames.chunks_exact_mut(stride).enumerate() {
-                let ns = k as u64 * 1_000_000_000 / u64::from(fps);
+                let ns = frame_ns(k as u64, fps);
                 if ns >= fade_ns {
                     break;
                 }
                 ensure!(!cancel(), "render cancelled");
-                let outgoing =
-                    old.sample(u64::from(prev.seconds) * 1_000_000_000 + ns, prev.seed)?;
-                effect
-                    .apply(ns as f64 / fade_ns as f64, outgoing, frame)
-                    .with_context(|| format!("scenes[{i}].transition frame {k}"))?;
+                fade.apply(k as u64, ns, frame)?;
             }
             Ok(())
         };
         let mut previous = None;
         for (i, s) in scenes.iter().enumerate() {
             ensure!(!cancel(), "render cancelled");
-            let mut next = open(s)?;
+            let mut next = self.open_source(map, i, &mut layout, false)?;
             let start = data.len();
             for k in 0..s.seconds * fps {
                 ensure!(!cancel(), "render cancelled");
-                let ns = u64::from(k) * 1_000_000_000 / u64::from(fps);
+                let ns = frame_ns(u64::from(k), fps);
                 data.extend_from_slice(next.sample(ns, s.seed)?);
             }
             if let Some(old) = previous.replace(next) {
@@ -307,6 +377,36 @@ impl Snapshot {
         })
     }
 }
+fn check_format(map: &Layout, fps: u32) -> Result<()> {
+    ensure!(
+        (1..=60).contains(&fps) && map.leds() <= 4096,
+        "expected 1..60 fps and at most 4096 LEDs"
+    );
+    Ok(())
+}
+
+fn frame_ns(slot: u64, fps: u32) -> u64 {
+    slot * 1_000_000_000 / u64::from(fps)
+}
+
+struct Fade<'a> {
+    outgoing: Source<'a>,
+    blend: Blend<'a>,
+    scene: usize,
+    duration_ns: u64,
+    tail_ns: u64,
+    seed: u32,
+}
+
+impl Fade<'_> {
+    fn apply(&mut self, slot: u64, ns: u64, frame: &mut [u8]) -> Result<()> {
+        let outgoing = self.outgoing.sample(self.tail_ns + ns, self.seed)?;
+        self.blend
+            .apply(ns as f64 / self.duration_ns as f64, outgoing, frame)
+            .with_context(|| format!("scenes[{}].transition frame {slot}", self.scene))
+    }
+}
+
 pub struct Cycle {
     data: Vec<u8>,
     stride: usize,
@@ -334,15 +434,32 @@ impl Cycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn score() -> Snapshot {
-        Snapshot{score:serde_json::from_str(r#"{"fade_ms":500,"scenes":[{"file":"a.lua","seconds":1},{"file":"b.lua","seconds":1}]}"#).unwrap(),assets:[("a.lua".into(),b"return function(x,y,z,u,t) return 40*t,0,0,0 end".to_vec()),("b.lua".into(),b"return function(x,y,z,u,t) return 100+40*t,0,0,0 end".to_vec())].into(),id:[0;32]}
+    const A: &[u8] = b"return function(x,y,z,u,t) return 40*t,0,0,0 end";
+    const B: &[u8] = b"return function(x,y,z,u,t) return 100+40*t,0,0,0 end";
+
+    fn score(seconds: u32, a: &[u8], b: Option<&[u8]>) -> Snapshot {
+        use serde_json::json;
+        let mut scenes = vec![json!({"file":"a.lua", "seconds":seconds})];
+        if b.is_some() {
+            scenes.push(json!({"file":"b.lua", "seconds":1}));
+        }
+        let raw = serde_json::to_vec(&json!({"fade_ms":500,"scenes":scenes})).unwrap();
+        Snapshot::resolve(&raw, |path, _| {
+            Ok(if path == Path::new("a.lua") {
+                a
+            } else {
+                b.unwrap()
+            }
+            .to_vec())
+        })
+        .unwrap()
     }
     fn map() -> Layout {
         Layout::parse(include_bytes!("../../../examples/spruce.json")).unwrap()
     }
     #[test]
     fn moving_outgoing_and_wrap() {
-        let cycle = score().compile(&map(), 4).unwrap();
+        let cycle = score(1, A, Some(B)).compile(&map(), 4).unwrap();
         assert_eq!(cycle.frames(), 8);
         assert_eq!(
             (0..=8).map(|k| cycle.frame(k)[1]).collect::<Vec<_>>(),
@@ -351,17 +468,15 @@ mod tests {
     }
     #[test]
     fn rejects_oversize_and_cancel() {
-        let mut s = score();
+        let s = score(1, A, Some(B));
         assert!(s.render(&map(), 30, || true).is_err());
-        s.score.scenes[0].seconds = 3500;
+        let s = score(3500, A, Some(B));
         assert!(s.compile(&map(), 60).is_err());
     }
     #[test]
     fn state_survives_both_fade_boundaries() {
-        let mut s = score();
-        for source in s.assets.values_mut() {
-            *source = b"local n=0; return function() n=n+1; return n,0,0,0 end".to_vec();
-        }
+        let stateful = b"local n=0; return function() n=n+1; return n,0,0,0 end";
+        let s = score(1, stateful, Some(stateful));
         let map = Layout::parse(
             br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1}]}"#,
         )
@@ -372,8 +487,7 @@ mod tests {
     }
     #[test]
     fn single_scene_has_no_fade() {
-        let mut s = score();
-        s.score.scenes.pop();
+        let s = score(1, A, None);
         let c = s.compile(&map(), 4).unwrap();
         assert_eq!(c.frame(0)[1], 0);
         assert_eq!(c.frame(4), c.frame(0));

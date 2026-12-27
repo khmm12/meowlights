@@ -21,7 +21,7 @@ end
 
 - `y` runs from base (0) to crown (1); `x` and `z` span −1 to 1. On a curtain `z = 0`.
 - `u` measures one turn around the tree or runs from left to right across a sheet. Wrap angular math to avoid a visible seam.
-- Use position, `t` and `seed` instead of counters. One VM persists across frames. The script environment exposes `math` without `random` or `randomseed`; no `os`, `io`, `require`, `print` or loaders.
+- Write Lua and WASM effects as pure functions of position, time and seed. The server may join a loop mid-scene or skip slots, so the same inputs must give the same color without counters, mutable state or previous frames. A Lua VM can persist across frames; it exposes `math` without `random` or `randomseed`, and no `os`, `io`, `require`, `print` or loaders.
 
 For agent-assisted authoring, give your coding agent [the skill](../skills/meowlights/SKILL.md) and a brief such as *amber lights gathering into a spiral over dark green branches*. The agent writes the shader. The CLI runs it; there is no model inside the CLI.
 

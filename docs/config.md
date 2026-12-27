@@ -11,6 +11,8 @@ Run in the unpacked kit. FFmpeg is only needed for video. Use `--map FILE` for s
 ./meowlights config render --config meowlights.yaml --playlist winter --preview gold.mp4
 ```
 
+Both commands render whole loops offline and keep the 64 MiB per-cycle limit. A longer playlist may stream on the server even when it cannot be rendered offline in one pass; review it in shorter sections.
+
 Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the bind address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
 
 ## Use a recorded clip
@@ -34,7 +36,7 @@ The playlist's `transition` supplies defaults. An incoming scene can override `t
 
 - `cut` is instant (the default without a transition). `crossfade` blends all LEDs at once.
 - `rise` resolves to [transitions/rise.lua](../transitions/rise.lua). A static mask returns one arrival in [0,1] per unique point. `feather` is the fraction of the transition spent changing each light, strictly between 0 and 1, default 0.25. Only masks take it.
-- `gilded` resolves to [transitions/gilded.shader.lua](../transitions/gilded.shader.lua). A shader receives `(x,y,z,u,p,from,to)` at each point inside the fade. `p` is linear progress, with the original colors guaranteed at the endpoints. `from` and `to` have `r`, `g`, `b`, `w` channels (0–255). Return four finite numbers in that order. The gold ribbon in the sample adds its own color, not just a mix of the two inputs. The player precomputes the cycle, never running guest code on the network clock.
+- `gilded` resolves to [transitions/gilded.shader.lua](../transitions/gilded.shader.lua). A shader receives `(x,y,z,u,p,from,to)` at each point inside the fade. `p` is linear progress, with the original colors guaranteed at the endpoints. `from` and `to` have `r`, `g`, `b`, `w` channels (0–255). Return four finite numbers in that order. The gold ribbon in the sample adds its own color, not just a mix of the two inputs. Compute the result from these inputs only; streamed playback can skip frames.
 - Use `.lua` or `.wasm` for effects in `effects/` and masks in `transitions/`; put `.shader` before the extension for a shader. Exactly one match per name. For Rust use `meowlights::shader!` with `fn(Point, f32, Rgbw, Rgbw) -> Rgbw`. Build [this example](../transitions/dusk.shader.rs) from source with `./meowlights build --transition transitions/dusk.shader.rs -o transitions/dusk.shader.wasm` and the wasm32-unknown-unknown target. In [JSON scores](playback.md), override `fade_ms` per scene (zero cuts), use `"transition":{"file":"dusk.shader.wasm"}` without feather. In portable projects and MCP use flat `.mask.lua`, `.mask.wasm`, `.shader.lua` or `.shader.wasm` names, text Lua or standard base64 WASM.
 
 ## Connect an installation
@@ -50,8 +52,9 @@ Only enroll a controller with no other owner. Start with a **new** private state
 
 - `server.listen` is a local IPv4 address and fixed port, e.g. `0.0.0.0:7491` for all interfaces. Default: `127.0.0.1:7491`. For remote clients set a concrete `--endpoint` at initialization. HTTP sends tokens in cleartext; `--tls` enables HTTPS. See [server setup](server.md).
 - `server.metrics: true` exposes unauthenticated `GET /metrics` on the same port. Off by default. Restrict access with a firewall.
+- `server.prefetch: "2s"` sets how far ahead the [server renders frames](server.md#streaming-playback). Use a string with an integer and `ms` or `s`, from `50ms` to `10s` inclusive. The frame count rounds up at the server FPS, with a minimum of two. The default is `2s` in all server modes; only YAML mode can override it. No CLI flag.
 - `devices.fir.uid` selects an enrollment by UID, not IP. Unmatched devices appear under `config.needs_enrollment` in status. A shared `sync` name requires at least two equal-duration tracks; it shares phase, not power.
-- The watcher prepares changes before retiring idle outputs. A busy session stays on its current immutable frames. `config.pending` lists delayed replacements, `targets[].approved` shows active revisions. A bad edit sets `reload_failed` and leaves the previous configuration running. Review and restart for listener, metrics, FPS, write policy, group membership, UID swaps between outputs or executable asset changes with automatic playback enabled (`restart_required`). Startup trusts the local tree; keep writers trusted. Editing a shared playlist affects all its devices.
+- The watcher prepares changes before replacing idle outputs. A busy session keeps its current snapshot. `config.pending` lists delayed replacements, `targets[].approved` shows active revisions. A bad edit sets `reload_failed` and leaves the previous configuration running. Review and restart for listener, metrics, FPS, prefetch, write policy, group membership, UID swaps between outputs or executable asset changes with automatic playback enabled (`restart_required`). Startup trusts the local tree; keep writers trusted. Editing a shared playlist affects all its devices.
 
 ### Choose an automatic playback policy
 
@@ -71,7 +74,7 @@ devices:
 
 `server.read_only` defaults to true. External editor changes are still watched. Set it to false locally and restart to enable write-back. `--read-only` locks the process. A server observing a switch back to read-only denies writes until restart. This controls configuration only, not library uploads, playback or private state.
 
-Pair an [operator](server.md) and substitute the latest `revision` after **each** operation. Use `--config meowlights.yaml` instead of `--profile ...` for local edits. Local checks use the simulated map for procedural playlists and saved layouts for recordings. Remote writes prepare the enrolled outputs before saving. One command edits one file; other comments and order are retained. The revision covers the entire installation including assets. On conflict read again; never blindly retry. External editors do not participate in the writer lock.
+Pair an [operator](server.md) and substitute the latest `revision` after **each** operation. Use `--config meowlights.yaml` instead of `--profile ...` for local edits. Local checks use the simulated map for procedural playlists and saved layouts for recordings. Remote writes validate the playback snapshots for the enrolled outputs before saving. One command edits one file; other comments and order are retained. The revision covers the entire installation including assets. On conflict read again; never blindly retry. External editors do not participate in the writer lock.
 
 ```sh
 ./meowlights --json config get --profile home.meow-profile

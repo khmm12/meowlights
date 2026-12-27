@@ -44,7 +44,18 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     fs::write(&asset, "return function() return 0,0,9,0 end")?;
     assert_eq!(service.status(Role::Reader), before);
     let after = open()?.status(Role::Reader);
-    for key in ["revision", "wire_sha256"] {
+    assert_eq!(item["streaming"], true);
+    assert_eq!(item["prefetch_frames"], 24);
+    assert!(item.get("wire_sha256").is_none());
+    let prepared = &service.outputs[0].deck.approved[item["revision"].as_str().unwrap()];
+    let map = &service.outputs[0].deck.library.target.map;
+    let mut frame = vec![0; map.leds() * 4];
+    prepared
+        .snapshot
+        .cursor(map, prepared.fps)?
+        .render_into(0, &mut frame)?;
+    assert_eq!(&frame[..4], &[0, 7, 3, 1]);
+    for key in ["revision", "score_sha256"] {
         assert_ne!(item[key], after["approved"][0][key]);
     }
     Ok(())

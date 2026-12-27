@@ -19,6 +19,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from player import Controller, collect, count, layout
+from rig import request
 
 exe = str(Path(sys.argv[1]).resolve())
 
@@ -31,7 +32,7 @@ def cli(*args, bad=False):
     return info
 
 
-async def tools(profile, workspace, role):
+async def tools(profile, workspace, role, offline):
     params = StdioServerParameters(
         command=exe, args=["mcp", "--profile", str(profile), "--workspace", str(workspace)]
     )
@@ -49,11 +50,16 @@ async def tools(profile, workspace, role):
             return json.loads(v.content[0].text)
 
         status = await call("player_status")
-        rev = status["approved"][0]["revision"]
+        [approval] = status["approved"]
+        rev = approval["revision"]
         assert rev in (await call("list_projects"))["revisions"]
         assert (await call("pull_project", revision=rev))["revision"] == rev
         report = await call("preview_playlist", revision=rev, fps=30)
-        assert report["wire_sha256"] == status["approved"][0]["wire_sha256"]
+        for key in ("revision", "score_sha256", "map_sha256", "fps", "frames", "wire_bytes"):
+            assert report[key] == approval[key] == offline[key]
+        assert report["map_sha256"] == status["target"]["map_sha256"]
+        assert approval["streaming"] is True and "wire_sha256" not in approval
+        assert report["wire_sha256"] == offline["wire_sha256"]
         if role == "author":
             draft = await call(
                 "save_effect",
@@ -99,7 +105,6 @@ def run(root):
         admin("init", "--listen", f"{ip}:{port}", bad=True)
     admin("init", "--listen", f"127.0.0.1:{port}", "--tls")
     sample = "examples/winter.meow.json"
-    rev = cli("project", sample)["revision"]
     with sp.Popen(
         [
             exe,
@@ -158,6 +163,10 @@ def run(root):
                 assert remote(role, "status")["role"] == role
                 if os.name == "posix":
                     assert (root / role).stat().st_mode & 0o077 == 0
+            geometry = root / "geometry.json"
+            geometry.write_bytes(request(root / "reader", "geometry"))
+            offline = cli("project", sample, "--map", geometry)
+            rev = offline["revision"]
             instance = remote("operator", "status")["instance"]
             remote("operator", "play", rev, "--instance", "stale", bad=True)
             remote("reader", "push", sample, bad=True)
@@ -169,12 +178,12 @@ def run(root):
             assert remote("author", "push", sample)["revision"] == rev
             remote("reader", "pull", rev, "-o", root / "check.json")
             assert cli("project", root / "check.json")["revision"] == rev
-            draft = asyncio.run(tools(root / "author", root / "a", "author"))
+            draft = asyncio.run(tools(root / "author", root / "a", "author", offline))
             assert draft in remote("reader", "list")["revisions"]
             remote("operator", "play", draft, "--instance", instance, bad=True)
             assert remote("operator", "status")["state"] == "idle"
-            asyncio.run(tools(root / "reader", root / "r", "reader"))
-            asyncio.run(tools(root / "operator", root / "o", "operator"))
+            asyncio.run(tools(root / "reader", root / "r", "reader", offline))
+            asyncio.run(tools(root / "operator", root / "o", "operator", offline))
             session = remote("operator", "play", rev, "--instance", instance)["session"]
             time.sleep(0.15)
             remote("operator", "play", rev, "--instance", instance, bad=True)
@@ -236,7 +245,7 @@ def run(root):
         )
 
     # Restart the same private server with only a loopback controller. Its
-    # pre-rendered allowlist must not follow edits to a file after launch.
+    # approved input snapshot must not follow edits to a file after launch.
     project = root / "approved.json"
     project.write_bytes(Path(sample).read_bytes())
     capture = root / "saved.json"

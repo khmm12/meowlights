@@ -7,8 +7,8 @@ mod tests;
 mod tree;
 use anyhow::{Context, Result, ensure};
 use meowlights_protocol::{ConfigCommand as Command, check_bind, valid_target};
-use meowlights_studio::{Project, Render, Snapshot, Target};
-use serde::{Deserialize, Serialize};
+use meowlights_studio::{Prefetch, Prepared, Project, Render, Snapshot, Target};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +24,22 @@ pub struct Server {
     pub read_only: bool,
     pub fps: u32,
     pub metrics: bool,
+    #[serde(serialize_with = "write_prefetch", deserialize_with = "read_prefetch")]
+    pub prefetch: Prefetch,
+}
+fn read_prefetch<'de, D: Deserializer<'de>>(d: D) -> Result<Prefetch, D::Error> {
+    let value = String::deserialize(d)?;
+    playlist::integer_duration_ms(&value)
+        .and_then(|ms| Prefetch::from_millis(ms).ok())
+        .ok_or_else(|| D::Error::custom("server.prefetch: expected integer ms or s, 50ms..10s"))
+}
+fn write_prefetch<S: Serializer>(prefetch: &Prefetch, s: S) -> Result<S::Ok, S::Error> {
+    let ms = prefetch.millis();
+    if ms.is_multiple_of(1000) {
+        s.collect_str(&format_args!("{}s", ms / 1000))
+    } else {
+        s.collect_str(&format_args!("{ms}ms"))
+    }
 }
 impl Default for Server {
     fn default() -> Self {
@@ -32,6 +48,7 @@ impl Default for Server {
             read_only: true,
             fps: 30,
             metrics: false,
+            prefetch: Prefetch::default(),
         }
     }
 }
@@ -127,6 +144,14 @@ impl Track {
             Program::Local { snapshot, .. } => target.local_snapshot(snapshot, fps),
         }
     }
+    pub fn prepare(&self, target: &Target, fps: u32, prefetch: Prefetch) -> Result<Prepared> {
+        match &self.program {
+            Program::Portable(p) => p.prepare(target, fps, prefetch),
+            Program::Local { snapshot, .. } => {
+                target.prepare_local_snapshot(snapshot.clone(), fps, prefetch)
+            }
+        }
+    }
     fn rehearsal_target<'a>(&'a self, demo: &'a Target) -> &'a Target {
         match &self.program {
             Program::Portable(_) => demo,
@@ -200,16 +225,31 @@ impl Installation {
         }
         reply
     }
-    pub fn rehearse(&self, assigned: &BTreeSet<&str>) -> Result<()> {
+    fn validate_unassigned(
+        &self,
+        assigned: &BTreeSet<&str>,
+        validate: impl Fn(&Track, &Target) -> Result<()>,
+    ) -> Result<()> {
         let demo = Target::open(None)?;
         for (name, track) in &self.tracks {
             if !assigned.contains(name.as_str()) {
-                track
-                    .render(track.rehearsal_target(&demo), self.root.server.fps)
+                validate(track, track.rehearsal_target(&demo))
                     .with_context(|| format!("playlists/{name}.yaml: simulation"))?;
             }
         }
         Ok(())
+    }
+    pub fn smoke_test_unassigned(&self, assigned: &BTreeSet<&str>) -> Result<()> {
+        self.validate_unassigned(assigned, |track, target| {
+            track.prepare(target, self.root.server.fps, self.root.server.prefetch)?;
+            Ok(())
+        })
+    }
+    pub fn rehearse(&self, assigned: &BTreeSet<&str>) -> Result<()> {
+        self.validate_unassigned(assigned, |track, target| {
+            track.render(target, self.root.server.fps)?;
+            Ok(())
+        })
     }
 }
 pub fn render(path: &Path, playlist: &str, target: &Target) -> Result<Render> {

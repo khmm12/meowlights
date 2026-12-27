@@ -90,16 +90,35 @@ impl<'a> FrozenCycle<'a> {
         stop: &AtomicBool,
         mut send: impl FnMut(&[u8], u64) -> Result<()>,
     ) -> Result<()> {
-        let mut next = epoch.is_none().then_some(0);
-        let start = epoch.unwrap_or_else(Instant::now);
-        while !stop.load(Relaxed) {
-            match poll_slot(&mut next, start.elapsed(), self.fps) {
-                Ok((slot, skipped)) => send(self.frame(slot), skipped)?,
-                Err(wait) => thread::sleep(wait.min(Duration::from_millis(20))),
-            }
-        }
-        Ok(())
+        play_clock(self.fps as u32, epoch, stop, |slot, skipped| {
+            send(self.frame(slot), skipped)
+        })
     }
+}
+
+/// The HTTP bootstrap and UDP pump use the same integer timebase.
+pub fn slot_at(elapsed: Duration, fps: u32) -> u64 {
+    at(elapsed, u64::from(fps))
+}
+
+/// Drive a frame source by absolute slot, dropping missed deadlines rather
+/// than sending a burst. Joining a running group isn't a missed deadline.
+pub fn play_clock(
+    fps: u32,
+    epoch: Option<Instant>,
+    stop: &AtomicBool,
+    mut send: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<()> {
+    ensure!((1..=60).contains(&fps), "invalid playback fps");
+    let mut next = epoch.is_none().then_some(0);
+    let start = epoch.unwrap_or_else(Instant::now);
+    while !stop.load(Relaxed) {
+        match poll_slot(&mut next, start.elapsed(), u64::from(fps)) {
+            Ok((slot, skipped)) => send(slot, skipped)?,
+            Err(wait) => thread::sleep(wait.min(Duration::from_millis(20))),
+        }
+    }
+    Ok(())
 }
 
 // A fresh join has no expected slot until its first frame. Once sending,

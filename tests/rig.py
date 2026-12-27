@@ -71,7 +71,7 @@ def request(profile, action, *, expected=(200,), **body):
         return raw
 
 
-def metrics(cli):
+def metrics(cli, *, revisions=1):
     text = request(cli.profile, "metrics").decode()
     samples = {}
     for line in text.splitlines():
@@ -79,8 +79,8 @@ def metrics(cli):
             continue
         key, value = line.split()
         assert key not in samples, key
-        samples[key] = int(value)
-    assert samples["meowlights_library_revisions"] == 1
+        samples[key] = float(value)
+    assert samples["meowlights_library_revisions"] == revisions
     assert samples["meowlights_snapshot_timestamp_seconds"] > 0
     assert "meowlights_playing" not in samples and "meowlights_frames_total" not in samples
     return samples
@@ -351,11 +351,130 @@ def legacy(cli):
     print("PASS legacy server rejects named routes")
 
 
+def streaming(cli):
+    root = cli.root
+    cli.init()
+    capture = put(root / "map.json", layout)
+    score = root / "score.json"
+    fps, seconds = 30, 3600
+    good = {"file": "good.lua", "seconds": 1}
+    (root / "good.lua").write_text("return function() return 0,0,80,0 end")
+    (root / "bad.lua").write_text("return function() missing_at_smoke() end")
+    (root / "bad.shader.lua").write_text("return function() missing_at_smoke() end")
+    with controller(root, "streaming") as (s, pin):
+        rig = put(
+            root / "rig.json",
+            {
+                "version": 1,
+                "targets": [
+                    dict(id="fir", map=capture.name, device=pin.name, allow_show=[score.name])
+                ],
+            },
+        )
+        opts = ("--rig", rig, "--fps", str(fps), "--metrics")
+        for scenes in (
+            [dict(good, file="bad.lua")],
+            [good, dict(good, fade_ms=500, transition={"file": "bad.shader.lua"})],
+        ):
+            put(score, {"scenes": scenes})
+            cli.admin("run", *opts, bad=True)
+            assert s.contacts == 0
+
+        put(score, {"scenes": [dict(good, seconds=seconds)]})
+        cli.run("show", score, "--map", capture, "--fps", str(fps), bad=True)
+
+        # Fail after the default lookahead, then fail a shader independently.
+        # A bad transition must not suppress a healthy incoming scene.
+        (root / "green.lua").write_text("return function() return 0,70,0,0 end")
+        (root / "late.shader.lua").write_text(
+            "return function(x,y,z,u,p,from,to) "
+            "if p > 0.3 then late_shader_error() end return 0,0,80,0 end"
+        )
+        (root / "late.lua").write_text(
+            "return function(x,y,z,u,t) "
+            "if t >= 3 and t < 4 then missing_late() end "
+            "return 60, t >= 4 and 90 or 0, 0, 0 end"
+        )
+        put(
+            score,
+            {
+                "scenes": [
+                    dict(good, file="late.lua", seconds=5),
+                    dict(good, seconds=1, fade_ms=500),
+                    dict(
+                        file="green.lua",
+                        seconds=seconds - 6,
+                        fade_ms=500,
+                        transition={"file": "late.shader.lua"},
+                    ),
+                ]
+            },
+        )
+
+        with cli.server(*opts):
+            status = cli.remote("--target", "fir", "status")
+            [approval] = status["approved"]
+            assert approval["revision"] == approval["score_sha256"]
+            assert approval["map_sha256"] == status["target"]["map_sha256"]
+            assert approval["streaming"] is True and approval["prefetch_frames"] == 2 * fps
+            assert approval["format"] == "wrgb8" and approval["fps"] == fps
+            assert approval["seconds"] == seconds and approval["frames"] == seconds * fps
+            assert approval["wire_bytes"] == seconds * fps * count * 4 > 64 << 20
+            assert not {"wire_sha256", "motion", "check_loop", "seam_delta"} & approval.keys()
+
+            def fir_metrics():
+                suffix = '{target="fir"}'
+                return {
+                    key.removeprefix("meowlights_").removesuffix(suffix): value
+                    for key, value in metrics(cli, revisions=0).items()
+                    if key.endswith(suffix)
+                }
+
+            assert fir_metrics()["render_errors_total"] == 0
+            session = cli.remote(
+                "--target",
+                "fir",
+                "play",
+                approval["revision"],
+                "--instance",
+                status["instance"],
+            )["session"]
+            red, blue = bytes([0, 60, 0, 0]) * count, bytes([0, 0, 0, 80]) * count
+            green = bytes([0, 0, 70, 0]) * count
+            wait_for(
+                "cut and continued playback",
+                lambda: sum(frame == green for _, frame in s.frames) >= fps,
+            )
+            current = cli.remote("--target", "fir", "status")
+            assert current["session"] == session and current["state"] == "playing"
+            frames = [frame for _, frame in s.frames]
+            cut = frames.index(blue)
+            assert s.first == red and frames[0] == red
+            assert all(frame == red for frame in frames[:cut])
+            second = frames.index(green)
+            assert second - cut >= 2 * fps
+            assert all(frame == blue for frame in frames[cut:second])
+            assert all(frame == green for frame in frames[second:])
+            m = fir_metrics()
+            assert m["render_errors_total"] == 2 and m["playback_failures_total"] == 0
+            assert 0 < m["render_duration_seconds"] < float("inf")
+            assert 0 <= m["buffer_fill_ratio"] <= 1
+            assert (
+                m["buffer_underruns_total"] >= 0 and m["buffer_underruns_total"].is_integer()
+            )
+            assert "missing_late" in (root / "server.log").read_text()
+            assert "late_shader_error" in (root / "server.log").read_text()
+            assert cli.remote("--target", "fir", "stop", session)["state"] == "idle"
+            assert (s.mode, s.position) == ("playlist", 1)
+    print("PASS smoke rejection, long streaming approval and late Lua error cut with metrics")
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
-        for check in (independent, synced, legacy):
+        for check in (independent, synced, legacy, streaming):
             directory = Path(tmp) / check.__name__
             directory.mkdir()
+            os.environ["MEOWLIGHTS_DATA_DIR"] = str(directory / "data")
             check(CLI(exe, directory))

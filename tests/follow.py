@@ -59,6 +59,8 @@ class WatchController(Controller):
         if s.case == "expired_preflight" and s.maps == 2 and s.sessions <= 2:
             return self.reply(401)
         mode = s.mode
+        if s.case == "bootstrap_override" and mode == "rt" and s.mode_reads[-1:] == ["rt"]:
+            s.mode = mode = "movie"
         if mode == "rt" and s.frames and s.rt_faults:
             fault = s.rt_faults.pop(0)
             if fault == "timeout":
@@ -334,8 +336,12 @@ def follow_lifecycle(cli, s, cmd, report):
         idle = until_idle(cli, "playlist")
         [approved] = idle["approved"]
         revision = report["score_sha256"]
-        assert approved["revision"] == revision, approved
-        assert approved["wire_sha256"] == report["wire_sha256"], approved
+        assert approved["revision"] == approved["score_sha256"] == revision, approved
+        assert approved["map_sha256"] == idle["target"]["map_sha256"]
+        for key in ("fps", "frames", "wire_bytes"):
+            assert approved[key] == report[key], approved
+        wire = bytes([204, 17, 33, 99]) * count * report["frames"]
+        assert report["wire_sha256"] == hashlib.sha256(wire).hexdigest()
         assert cli.remote("list")["revisions"] == []
         pulled = cli.root / "unpublished.json"
         cli.remote("pull", revision, "-o", pulled, bad=True)
@@ -443,6 +449,16 @@ def interrupted_power_on(cli, s, cmd):
             warning = "session expired" if s.case == "repeat_expiry" else "HTTP 503"
             assert warning in (cli.root / "server.log").read_text()
             print(f"PASS {s.case} discards the power-on edge")
+
+
+def bootstrap_override(cli, s, cmd):
+    with cli.server(*cmd):
+        until_idle(cli, "playlist")
+        observe(s, "off")
+        observe(s, "playlist")
+        until_idle(cli, "movie")
+        assert s.first is None and not s.frames and s.writes == ["led/mode"]
+    print("PASS manual override while sampling forbids bootstrap and restoration")
 
 
 def expired_preflight(cli, s, cmd):
@@ -561,6 +577,7 @@ def run(exe, root):
         ("remap", remapped_controller),
         ("monitor_recovery", monitor_recovery),
         ("reject_restore", reject_restore),
+        ("bootstrap_override", bootstrap_override),
         ("expired_preflight", expired_preflight),
     ):
         folder = root / case

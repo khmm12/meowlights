@@ -1,11 +1,11 @@
 //! Local installation manifest. All targets are validated and frozen before any
 //! worker contacts hardware. No approval or controller path is part of the API.
-use super::{Deck, Output, Player, Settings, auth};
+use super::{Deck, Output, Player, Settings, auth, devices};
 use crate::sessions::Timeline;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
 use meowlights_protocol::valid_target;
-use meowlights_studio::{DEMO, Project, Target, Workspace, bounded, parent};
+use meowlights_studio::{DEMO, Prefetch, Project, Target, Workspace, bounded, parent};
 use meowlights_twinkly::Controller;
 use serde::Deserialize;
 use std::{
@@ -100,8 +100,8 @@ pub(super) fn load(settings: &Settings) -> Result<Vec<Output>> {
         .iter()
         .map(|t| t.allow.len() + t.allow_show.len())
         .sum::<usize>();
-    ensure!(count <= 32, "approved show limit: 32 cycles / 128 MiB");
-    let mut budget = 128 << 20;
+    ensure!(count <= 32, "approved show limit: 32 approvals");
+    let mut budget = devices::BUDGET;
     let mut groups = BTreeMap::<String, Group>::new();
     let mut outputs = Vec::new();
     for track in tracks {
@@ -162,29 +162,28 @@ impl Track {
         let mut approved = BTreeMap::new();
         // File paths come only from the local CLI or a trusted rig. In particular,
         // never retry a malformed portable project as a filesystem score.
+        let prefetch = Prefetch::default();
         let projects = allow
             .iter()
-            .map(|file| Project::parse(&bounded(file)?)?.render(&library.target, fps, None));
+            .map(|file| Project::parse(&bounded(file)?)?.prepare(&library.target, fps, prefetch));
         let shows = allow_show
             .iter()
-            .map(|file| library.target.local_show(file, fps));
-        for render in projects.chain(shows) {
-            let render = render?;
-            ensure!(
-                render.data.len() <= *budget,
-                "approved show limit: 32 cycles / 128 MiB"
-            );
-            *budget -= render.data.len();
+            .map(|file| library.target.prepare_local_show(file, fps, prefetch));
+        for prepared in projects.chain(shows) {
+            let prepared = prepared?;
+            *budget = budget
+                .checked_sub(prepared.bytes())
+                .context("approved show limit: 128 MiB of assets and frame buffers")?;
             // Approval is not publication. Only an explicit push stores source.
-            let revision = render.info["revision"]
+            let revision = prepared.info["revision"]
                 .as_str()
                 .context("missing revision")?;
-            approved.insert(revision.to_owned(), render);
+            approved.insert(revision.to_owned(), prepared);
         }
         let device = device.as_deref().map(bounded).transpose()?;
         let clock = if let Some(group) = group {
             let cycle = approved.values().next().context("missing sync track")?;
-            let frames = cycle.data.len() / (library.target.map.leds() * 4);
+            let frames = cycle.frames;
             ensure!(
                 *group.frames.get_or_insert(frames) == frames,
                 "sync tracks must have equal durations"

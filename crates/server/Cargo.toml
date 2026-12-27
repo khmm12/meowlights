@@ -25,3 +25,4 @@ meowlights-player = { path = "../player" }
 meowlights-protocol = { path = "../protocol" }
 meowlights-studio = { path = "../studio" }
 meowlights-twinkly = { path = "../twinkly" }
+rtrb = "0.4.1"

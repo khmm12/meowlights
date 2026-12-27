@@ -106,6 +106,10 @@ fn integer_suffix(raw: &str, suffix: &str) -> Option<u32> {
     }
 }
 
+pub(super) fn integer_duration_ms(raw: &str) -> Option<u32> {
+    integer_suffix(raw, "ms").or_else(|| integer_suffix(raw, "s")?.checked_mul(1000))
+}
+
 impl Rule {
     fn resolve(
         transition: &Transition,
@@ -122,8 +126,7 @@ impl Rule {
             .duration
             .as_deref()
             .map(|raw| {
-                integer_suffix(raw, "ms")
-                    .or_else(|| integer_suffix(raw, "s")?.checked_mul(1000))
+                integer_duration_ms(raw)
                     .filter(|&ms| ms <= MAX_SECONDS * 1000)
                     .with_context(|| {
                         format!("{path}.duration: expected integer ms or s, at most 1 hour")

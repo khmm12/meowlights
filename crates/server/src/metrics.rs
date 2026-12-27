@@ -156,6 +156,34 @@ impl Service {
         );
         series!(
             s,
+            "buffer_fill_ratio",
+            "gauge",
+            "Fraction of the prefetch queue filled at the last sample.",
+            f64::from_bits(s.totals.fill.load(Relaxed))
+        );
+        series!(
+            s,
+            "buffer_underruns_total",
+            "counter",
+            "Playback slots repeating a previous frame because rendering fell behind.",
+            s.totals.underruns.load(Relaxed)
+        );
+        series!(
+            s,
+            "render_duration_seconds",
+            "gauge",
+            "Time spent rendering the last frame.",
+            s.totals.render_ns.load(Relaxed) as f64 / 1e9
+        );
+        series!(
+            s,
+            "render_errors_total",
+            "counter",
+            "Runtime scene rendering failures.",
+            s.totals.render_errors.load(Relaxed)
+        );
+        series!(
+            s,
             "playback_failures_total",
             "counter",
             "Sessions ending with an error.",

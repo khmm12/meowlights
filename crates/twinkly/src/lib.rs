@@ -140,7 +140,7 @@ fn check_cancelled(stop: &AtomicBool) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum RtOwnership {
+pub enum RtOwnership {
     Takeover,
     External,
 }
@@ -194,7 +194,7 @@ impl Connection<'_> {
         stop: &AtomicBool,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.stream_sampled_inner(map, first, stop, pump, RtOwnership::Takeover)
+        self.try_stream_sampled(map, || Ok(first()), stop, pump, RtOwnership::Takeover)
     }
 
     /// Stream while the controller is already in RT, without taking or restoring
@@ -206,13 +206,14 @@ impl Connection<'_> {
         stop: &AtomicBool,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.stream_sampled_inner(map, first, stop, pump, RtOwnership::External)
+        self.try_stream_sampled(map, || Ok(first()), stop, pump, RtOwnership::External)
     }
 
-    fn stream_sampled_inner<'frame, T>(
+    /// Like `stream_sampled`, but a failed bootstrap must never send a frame.
+    pub fn try_stream_sampled<'frame, T>(
         &mut self,
         map: &Layout,
-        first: impl FnOnce() -> &'frame [u8],
+        first: impl FnOnce() -> Result<&'frame [u8]>,
         stop: &AtomicBool,
         pump: impl FnOnce(&Sender<'_>) -> Result<T>,
         ownership: RtOwnership,
@@ -223,7 +224,8 @@ impl Connection<'_> {
             stop,
             || {
                 let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(first))
-                    .map_err(|_| anyhow::anyhow!("initial frame sampler panicked"))?;
+                    .map_err(|_| anyhow::anyhow!("initial frame sampler panicked"))?
+                    .map_err(|e| anyhow::anyhow!("initial frame sampler: {e:#}"))?;
                 ensure!(frame.len() == stride, "wrong initial frame size");
                 Ok(frame)
             },
@@ -254,14 +256,13 @@ impl Connection<'_> {
         let start = |control: &mut Control<'_>| {
             control.require("rt")?;
             check_cancelled(stop)?;
-            let frame = first()?;
-            if external {
-                // Sampling can take time; recheck external mode on the same
-                // authenticated session before writing anything to the LEDs.
-                check_cancelled(stop)?;
-                control.require("rt")?;
-                check_cancelled(stop)?;
-            }
+            let frame = first();
+            check_cancelled(stop)?;
+            let frame = frame?;
+            // A late join can wait for a seek. A manual override during
+            // sampling wins even if we originally requested RT ourselves.
+            control.require("rt")?;
+            check_cancelled(stop)?;
             control.first(frame)
         };
         let (prior, first_ack) = match ownership {

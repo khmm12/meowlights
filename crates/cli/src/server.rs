@@ -90,7 +90,7 @@ pub enum Server {
         /// Explicitly allow streaming to this pinned Twinkly controller
         #[arg(long, requires = "map")]
         device: Option<PathBuf>,
-        /// Trusted local project to compile and permit for playback; repeat as needed
+        /// Trusted local project to smoke-test and approve for streaming; repeat as needed
         #[arg(long)]
         allow: Vec<PathBuf>,
         /// Trusted file score (local assets only); repeat to approve additional shows

@@ -1,15 +1,16 @@
-//! Only locally approved frames enter the playback clock. Uploads are inert.
+//! Only locally approved sources enter the playback clock. Uploads are inert.
+mod buffer;
 mod follow;
 mod timeline;
 use super::auth::random;
 use anyhow::{Context, Result, ensure};
 pub(crate) use follow::FollowLease;
-use meowlights_player::FrozenCycle;
-use meowlights_studio::{Render, Workspace};
-use meowlights_twinkly::{Connection, Controller, Sender};
+use meowlights_player::{play_clock, slot_at};
+use meowlights_studio::{Prepared, Workspace};
+use meowlights_twinkly::{Connection, Controller, RtOwnership, Sender};
 use serde_json::{Value, json};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     sync::{
         Arc,
@@ -27,13 +28,17 @@ pub(crate) struct Counters {
     pub sessions: AtomicU64,
     pub failures: AtomicU64,
     pub reauthentications: AtomicU64,
+    pub fill: AtomicU64,
+    pub underruns: AtomicU64,
+    pub render_ns: AtomicU64,
+    pub render_errors: AtomicU64,
 }
 
 pub(crate) struct Deck {
     pub library: Workspace,
     pub follow: Option<meowlights_config::Follow>,
     pub device: Option<Vec<u8>>,
-    pub approved: BTreeMap<String, Render>,
+    pub approved: BTreeMap<String, Prepared>,
     pub instance: String,
     pub sync: Option<Arc<Timeline>>,
 }
@@ -69,49 +74,70 @@ impl Playback {
         totals: &Counters,
         controller: Option<&mut Connection<'_>>,
     ) -> Result<()> {
-        let render = &deck.approved[&self.revision];
+        let program = &deck.approved[&self.revision];
         let map = &deck.library.target.map;
-        let cycle = FrozenCycle::new(&render.data, map.leds() * 4, render.fps)?;
-        // Preflight may take time or fail without ever sending a frame. Join
-        // only at the first-frame sample (or pump entry for simulated output).
-        let member = OnceCell::new();
-        let epoch = || {
-            deck.sync
-                .as_deref()
-                .map(|timeline| member.get_or_init(|| timeline.join(Instant::now)).epoch)
-        };
-        let first = || cycle.frame_at(epoch().map_or(Duration::ZERO, |start| start.elapsed()));
-        let pump = |sender: Option<&Sender<'_>>| {
-            cycle.play_observed(epoch(), &self.stop, |frame, skipped| {
-                totals.skipped.fetch_add(skipped, Relaxed);
-                if let Some(sender) = sender {
-                    sender.send(frame)?;
-                } else {
-                    std::hint::black_box(frame);
+        buffer::with_buffer(program, map, totals, |mut frames| {
+            // Prepare the local start before acquiring RT. A late join can
+            // seek outside the buffer, but only after a successful preflight.
+            frames.prime(0, &self.stop)?;
+            let member = OnceCell::new();
+            let epoch = || {
+                deck.sync
+                    .as_deref()
+                    .map(|timeline| member.get_or_init(|| timeline.join(Instant::now)).epoch)
+            };
+            // These callbacks run consecutively on this thread. Release the
+            // bootstrap borrow before the UDP pump takes over the same reader.
+            let frames = RefCell::new(frames);
+            let initial = OnceCell::new();
+            let first = || -> Result<&[u8]> {
+                let slot = slot_at(
+                    epoch().map_or(Duration::ZERO, |start| start.elapsed()),
+                    program.fps,
+                );
+                let frame = frames.borrow_mut().prime(slot, &self.stop)?.to_vec();
+                Ok(initial.get_or_init(|| frame))
+            };
+            let pump = |sender: Option<&Sender<'_>>| {
+                let mut frames = frames.borrow_mut();
+                let start = epoch();
+                if sender.is_none()
+                    && let Some(start) = start
+                {
+                    frames.prime(slot_at(start.elapsed(), program.fps), &self.stop)?;
                 }
-                self.frames.fetch_add(1, Relaxed);
-                totals.frames.fetch_add(1, Relaxed);
-                Ok(())
-            })
-        };
-        let stream = |controller: &mut Connection<'_>| {
-            if deck.follow == Some(meowlights_config::Follow::Rt) {
-                controller.follow_rt_sampled(map, first, &self.stop, |s| pump(Some(s)))
-            } else if deck.sync.is_some() {
-                controller.stream_sampled(map, first, &self.stop, |s| pump(Some(s)))
+                play_clock(program.fps, start, &self.stop, |slot, skipped| {
+                    let frame = frames.sample(slot)?;
+                    totals.skipped.fetch_add(skipped, Relaxed);
+                    if let Some(sender) = sender {
+                        sender.send(frame)?;
+                    } else {
+                        std::hint::black_box(frame);
+                    }
+                    self.frames.fetch_add(1, Relaxed);
+                    totals.frames.fetch_add(1, Relaxed);
+                    Ok(())
+                })
+            };
+            let stream = |controller: &mut Connection<'_>| {
+                let ownership = if deck.follow == Some(meowlights_config::Follow::Rt) {
+                    RtOwnership::External
+                } else {
+                    RtOwnership::Takeover
+                };
+                controller.try_stream_sampled(map, first, &self.stop, |s| pump(Some(s)), ownership)
+            };
+            if let Some(controller) = controller {
+                stream(controller)
+            } else if let Some(config) = &deck.device {
+                stream(
+                    &mut Controller::acquire(config, map)?
+                        .connect_counted(&totals.reauthentications),
+                )
             } else {
-                controller.stream(map, first(), &self.stop, |s| pump(Some(s)))
+                pump(None)
             }
-        };
-        if let Some(controller) = controller {
-            stream(controller)
-        } else if let Some(config) = &deck.device {
-            stream(
-                &mut Controller::acquire(config, map)?.connect_counted(&totals.reauthentications),
-            )
-        } else {
-            pump(None)
-        }
+        })
     }
 }
 struct Session {
@@ -137,6 +163,12 @@ impl Player {
                 Ok(Ok(())) => {
                     self.release_uncertain = false;
                     false
+                }
+                Ok(Err(e))
+                    if matches!(e.downcast_ref(), Some(meowlights_twinkly::Yield::Cancelled))
+                        && !e.is::<meowlights_twinkly::ReleaseFailed>() =>
+                {
+                    self.release_uncertain
                 }
                 Ok(Err(e)) => {
                     self.release_uncertain |= e.is::<meowlights_twinkly::ReleaseFailed>();
@@ -296,6 +328,23 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_during_bootstrap_is_not_a_playback_failure() {
+        let mut player = Player {
+            active: Some(Session {
+                grant: String::new(),
+                playback: Arc::default(),
+                worker: thread::spawn(|| Err(meowlights_twinkly::Yield::Cancelled.into())),
+            }),
+            following: None,
+            totals: Arc::default(),
+            ..Default::default()
+        };
+        player.finish();
+        assert_eq!(player.status()["state"], "idle");
+        assert_eq!(player.totals.failures.load(Relaxed), 0);
+    }
 
     #[test]
     fn failed_preflight_allows_reconfiguration_but_failed_release_does_not() {

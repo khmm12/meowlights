@@ -26,8 +26,10 @@ done
 - Paths resolve relative to the JSON file. Only load trusted local scores. Each `seconds` includes the incoming `fade_ms`; omitted seed and fade default to zero. A single scene loops without a transition. Both animations advance during every blend, including last → first.
 - [Lua and WASM shaders](config.md) can return their own RGBW. Scene `fade_ms` overrides the global duration, including `0` for a cut.
 - Without `transition`, the fade covers the entire installation at once. A [mask](../transitions/helix.rs) returns the arrival time per point in [0,1] via `meowlights::transition!`. `feather` is the fraction of the fade spent blending each light (strictly between 0 and 1). Masks require two or more scenes and a positive fade.
-- The player precomputes the cycle, so Lua GC and WASM execution stay off the frame clock. A worker checks the score and asset contents every 400 ms. It renders a replacement, rechecks its inputs, then crossfades to its start over half a second. A rejected edit leaves playback running. For multi-file updates, stage versioned assets and atomically replace the score last. Restart for a new map, device or frame rate.
-- Limits: 128 scenes, 1 hour, 8 MiB per asset (including recordings), 32 MiB of assets in total, 64 MiB per rendered cycle. Allow memory for two cycles plus compilation. `--json serve` reports the initial hashes, processed frames, missed slots, maximum send gap and reload count on exit.
+- Standalone `serve` precomputes the cycle. A worker checks the score and asset contents every 400 ms. It renders a replacement, rechecks its inputs, then crossfades to its start over half a second. A rejected edit leaves playback running. For multi-file updates, stage versioned assets and atomically replace the score last. Restart for a new map, device or frame rate.
+- Limits for `show` and `serve`: 128 scenes, 1 hour, 8 MiB per asset (including recordings), 32 MiB of assets in total, 64 MiB per rendered cycle. Allow memory for two cycles plus compilation when reloading `serve`. `--json serve` reports the initial hashes, processed frames, missed slots, maximum send gap and reload count on exit.
+
+`show`, `config render`, and offline previews and exports still render the requested frames and report their hashes. `server run` instead uses [streaming playback](server.md#streaming-playback) and does not report a full-cycle frame hash.
 
 ### Reuse a recorded scene
 
@@ -39,7 +41,7 @@ A trusted local score can mix `.wrgb` clips with procedural scenes. Use `./meowl
 {"scenes":[{"file":"frames/movie.wrgb","seconds":30,"fps":25,"layout":"LAYOUT"}]}
 ```
 
-Run `./meowlights --json show show.json --map tree.json --fps 30` before playback. The clip loops inside its dwell; the renderer interpolates between source frames, including across wrap. If you have a reference, compare the complete `wire_sha256` at the same output rate. A headerless recording cannot identify its own map: never relabel it to pass a check. Re-render after remapping. Recordings stay local, outside portable projects and the shared library. For a fixed server snapshot see [local shows](server.md).
+Review with `./meowlights --json show show.json --map tree.json --fps 30`. The clip loops inside its dwell; the renderer interpolates between source frames, including across wrap. If you have a reference, compare the offline `wire_sha256` at the same output rate. A headerless recording cannot identify its own map: never relabel it to pass a check. Re-render after remapping. Recordings stay local, outside portable projects and the shared library. For a fixed server snapshot see [local shows](server.md).
 
 ### Optional Twinkly transport (experimental)
 

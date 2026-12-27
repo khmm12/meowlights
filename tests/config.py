@@ -179,6 +179,16 @@ def local(cli, path):
     score = root / "playlists/winter.yaml"
     original = path.read_text()
     run("check")
+    for prefetch, bad in (
+        ("50ms", False),
+        ("10s", False),
+        ("49ms", True),
+        ("10001ms", True),
+        ("1.5s", True),
+        ("500", True),
+    ):
+        path.write_text(original.replace("server:\n", f"server:\n  prefetch: {prefetch}\n"))
+        run("check", bad=bad)
     rt = original.replace(
         "follow_playlist: false", "follow_playlist: false\n    follow_rt: true"
     )
@@ -241,6 +251,7 @@ def local(cli, path):
 
 
 def connected(cli, path):
+    path.write_text(path.read_text().replace("server:\n", "server:\n  prefetch: 130ms\n"))
     opts = ("--config", path)
     cli.admin("init", *opts, "--tls")
     cli.admin("run", *opts, "--manage-devices", bad=True)
@@ -283,6 +294,17 @@ def connected(cli, path):
             assert not cli.remote("list")["revisions"]
             reloads(cli, path, s, config, assign)
             writable = path.read_text()
+            target = cli.remote("--target", "fir", "status")
+            path.write_text(writable.replace("130ms", "10s"))
+            wait_for(
+                "prefetch restart", lambda: cli.remote("status")["config"]["restart_required"]
+            )
+            assert cli.remote("--target", "fir", "status") == target
+            path.write_text(writable)
+            wait_for(
+                "prefetch restored",
+                lambda: not cli.remote("status")["config"]["restart_required"],
+            )
             path.write_text(writable.replace("read_only: false", "read_only: true"))
             assert config("get")["runtime"]["read_only"]
             path.write_text(writable)
@@ -311,6 +333,14 @@ def recorded_reload(cli, path, enrolled):
     score.write_text(
         f"version: 1\nlayout: '{layout_id}'\nscenes:\n  - recording: clip\n    fps: 25\n    duration: 1s\n"
     )
+
+    def recorded_revision():
+        report = cli.run(
+            "config", "render", "--config", path, "--playlist", "recorded", "--map", original
+        )
+        assert report["wire_sha256"] == hashlib.sha256(clip.read_bytes() * FPS).hexdigest()
+        return report["score_sha256"]
+
     with cli.server("--config", path, pair=False):
 
         def approved():
@@ -330,15 +360,16 @@ def recorded_reload(cli, path, enrolled):
             config["revision"],
         )
         current = approved()
-        assert current["wire_sha256"] == hashlib.sha256(clip.read_bytes() * FPS).hexdigest()
+        assert current["revision"] == current["score_sha256"] == recorded_revision()
         assert current["source"] == "local_show" and not cli.remote("list")["revisions"]
         clip.write_bytes(b"bad frame")
         wait_for("broken clip", lambda: cli.remote("status")["config"]["reload_failed"])
         assert approved() == current
         clip.write_bytes(bytes([4, 3, 2, 1]) * len(capture["coordinates"]))
-        expected = hashlib.sha256(clip.read_bytes() * FPS).hexdigest()
-        wait_for("new clip", lambda: approved()["wire_sha256"] == expected)
-        assert approved()["revision"] != current["revision"]
+        expected = recorded_revision()
+        assert expected != current["revision"]
+        wait_for("new clip", lambda: approved()["revision"] == expected)
+        assert approved()["score_sha256"] == expected
     print("PASS recorded YAML, private enrollment, invalid clip recovery and reload")
 
 
@@ -427,16 +458,19 @@ def reloads(cli, path, s, config, assign):
     def status():
         return target("status")
 
-    def digest(playlist):
+    def render_report(playlist):
         capture = put(cli.root / "spruce.json", layout)
         return cli.run(
             "config", "render", "--config", path, "--playlist", playlist, "--map", capture
-        )["wire_sha256"]
+        )
 
     old = status()
     [approval] = old["approved"]
     assert old["live"] and old["state"] == "idle" and not s.writes
-    assert approval["fps"] == FPS and approval["wire_sha256"] == digest("winter")
+    assert approval["fps"] == FPS and approval["prefetch_frames"] == 3  # ceil(.130 * 16)
+    original_winter = render_report("winter")
+    assert approval["revision"] == original_winter["revision"]
+    assert approval["score_sha256"] == original_winter["score_sha256"]
     score = path.parent / "playlists/winter.yaml"
     source = score.read_text()
     rev = config("get")["revision"]
@@ -447,9 +481,10 @@ def reloads(cli, path, s, config, assign):
     assert score.read_text() == broken
     assert status()["instance"] == old["instance"] and status()["approved"] == [approval]
     score.write_text(source.replace("type: pivot", "type: crossfade"))
-    winter = digest("winter")
-    assert winter != approval["wire_sha256"]
-    wait_for("idle reload", lambda: status()["approved"][0]["wire_sha256"] == winter)
+    winter = render_report("winter")
+    assert winter["revision"] != approval["revision"]
+    assert winter["wire_sha256"] != original_winter["wire_sha256"]
+    wait_for("idle reload", lambda: status()["approved"][0]["revision"] == winter["revision"])
     active = status()
     assert active["instance"] != old["instance"] and not s.writes
     api(cli.profile, 409, action="assign", id="fir", playlist="summer", if_revision=rev)
@@ -476,8 +511,12 @@ def reloads(cli, path, s, config, assign):
     wait_for("old session still advancing", lambda: len(s.frames) > count + FPS)
     assert status()["session"] == session and status()["instance"] == active["instance"]
     target("stop", session)
-    summer = digest("summer")
-    wait_for("deferred switch", lambda: status()["approved"][0]["wire_sha256"] == summer)
+    summer = render_report("summer")
+    wire = bytes([8, 0, 40, 120]) * len(layout["coordinates"]) * FPS
+    assert summer["wire_sha256"] == hashlib.sha256(wire).hexdigest()
+    wait_for(
+        "deferred switch", lambda: status()["approved"][0]["revision"] == summer["revision"]
+    )
     new = status()
     assert new["state"] == "idle" and new["instance"] != active["instance"]
     assert cli.remote("status")["config"]["pending"] == []
@@ -489,6 +528,7 @@ def reloads(cli, path, s, config, assign):
 def follow_rt(cli, path):
     path.write_text(
         path.read_text()
+        .replace("server:\n", "server:\n  prefetch: 50ms\n")
         .replace("playlist: winter", "playlist: summer")
         .replace("follow_playlist: false", "follow_rt: true")
     )
@@ -523,6 +563,7 @@ def follow_rt(cli, path):
         def playing(start, starts):
             active = wait_for("RT follower playing", lambda: at("playing"))
             assert active["controller_mode"] == s.mode_reads[-1] == "rt"
+            assert active["approved"][0]["prefetch_frames"] == 2  # minimum at 16 fps
             wait_for("RT UDP frames", lambda: len(s.frames) >= start + 3)
             wire = bytes([8, 0, 40, 120]) * len(layout["coordinates"])
             assert not s.udp_before_bootstrap and s.first == wire

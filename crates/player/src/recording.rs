@@ -28,7 +28,7 @@ pub(super) struct Recording<'a> {
     frame: Vec<u8>,
 }
 impl<'a> Recording<'a> {
-    pub(super) fn new(map: &Layout, raw: &'a [u8], fps: u32) -> Result<Self> {
+    pub(super) fn validate(map: &Layout, raw: &[u8]) -> Result<()> {
         let stride = map.leds() * 4;
         ensure!(
             !raw.is_empty() && raw.len().is_multiple_of(stride),
@@ -52,11 +52,15 @@ impl<'a> Recording<'a> {
                 }
             }
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    pub(super) fn from_validated(map: &Layout, raw: &'a [u8], fps: u32) -> Self {
+        Self {
             raw,
             fps,
-            frame: vec![0; stride],
-        })
+            frame: vec![0; map.leds() * 4],
+        }
     }
 
     pub(super) fn sample(&mut self, ns: u64) -> &[u8] {

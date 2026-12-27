@@ -5,7 +5,7 @@ use crate::auth;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
 use meowlights_protocol::{DeviceCommand as Command, valid_digest, valid_target};
-use meowlights_studio::{Render, Target, Workspace, bounded, digest};
+use meowlights_studio::{Prefetch, Prepared, Snapshot, Target, Workspace, bounded, digest};
 use meowlights_twinkly::{
     Controller,
     discovery::{self, Options},
@@ -66,23 +66,27 @@ impl Device {
     pub(crate) fn following(&self) -> bool {
         self.assignment.as_ref().is_some_and(|a| a.follow_playlist)
     }
-    pub(crate) fn render(&self, library: &Workspace, fps: u32) -> Result<Option<Render>> {
+    pub(crate) fn prepare(&self, library: &Workspace, fps: u32) -> Result<Option<Prepared>> {
         let Some(a) = &self.assignment else {
             return Ok(None);
         };
-        let r = match &a.source {
-            Source::Project(hash) => library.load(hash)?.render(&library.target, fps, None)?,
+        let prefetch = Prefetch::default();
+        let prepared = match &a.source {
+            Source::Project(hash) => library
+                .load(hash)?
+                .prepare(&library.target, fps, prefetch)?,
             Source::Show { path, revision } => {
-                let render = library.target.local_show(path, fps)?;
+                let snapshot = Snapshot::load(path)?;
                 ensure!(
-                    render.info["revision"] == *revision,
+                    snapshot.fingerprint() == *revision,
                     "local score changed; assign the reviewed version again"
                 );
-                render
+                library
+                    .target
+                    .prepare_local_snapshot(snapshot, fps, prefetch)?
             }
         };
-        ensure!(r.data.len() <= 128 << 20, "show exceeds player budget");
-        Ok(Some(r))
+        Ok(Some(prepared))
     }
     pub(crate) fn describe(&self, id: &str) -> Value {
         let revision = self.assignment.as_ref().and_then(|a| match &a.source {
@@ -108,7 +112,7 @@ pub(crate) const BUDGET: usize = 128 << 20;
 pub(crate) fn charge(remaining: &mut usize, bytes: usize) -> Result<()> {
     *remaining = remaining
         .checked_sub(bytes)
-        .context("managed show limit: 128 MiB")?;
+        .context("managed show limit: 128 MiB of assets and frame buffers")?;
     Ok(())
 }
 pub(crate) const FILE: &str = "devices.json";
@@ -149,8 +153,8 @@ impl Registry {
                 &state.join("library"),
                 Target::from_capture(&d.geometry()?, false)?,
             )?;
-            if let Some(render) = d.render(&w, self.fps)? {
-                charge(&mut budget, render.data.len())?;
+            if let Some(prepared) = d.prepare(&w, self.fps)? {
+                charge(&mut budget, prepared.bytes())?;
             }
         }
         Ok(())
@@ -176,16 +180,11 @@ impl Registry {
                 show,
                 follow_playlist,
             } => {
-                let fps = self.fps;
                 let device = self.device(&id)?;
                 let path = show.canonicalize()?;
-                let render =
-                    Target::from_capture(&device.geometry()?, false)?.local_show(&path, fps)?;
-                ensure!(render.data.len() <= 128 << 20, "show exceeds player budget");
-                let revision = render.info["revision"]
-                    .as_str()
-                    .context("missing local revision")?
-                    .to_owned();
+                // The transaction's validation reads and checks this exact
+                // revision against the enrolled layout before persisting it.
+                let revision = Snapshot::load(&path)?.fingerprint();
                 device.assignment = Some(Assignment {
                     source: Source::Show { path, revision },
                     follow_playlist,
@@ -343,4 +342,40 @@ fn managed_budget_is_shared_across_assignments() {
     assert!(charge(&mut remaining, 11).is_err());
     charge(&mut remaining, 10).unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn managed_validation_accepts_long_local_shows_but_rejects_source_changes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("show.json");
+    let effect = tmp.path().join("show.lua");
+    std::fs::write(&path, br#"{"scenes":[{"file":"show.lua","seconds":3600}]}"#)?;
+    std::fs::write(&effect, "return function() return 1,2,3,4 end")?;
+    let layout = serde_json::from_slice(meowlights_studio::DEMO)?;
+    let mut registry = Registry {
+        version: 1,
+        fps: 30,
+        devices: BTreeMap::from([(
+            "fir".to_owned(),
+            Device {
+                name: "fir".to_owned(),
+                pin: Value::Null,
+                layout,
+                assignment: None,
+            },
+        )]),
+    };
+    registry.change(
+        &Options::default(),
+        Edit::LocalShow {
+            id: "fir".to_owned(),
+            show: path,
+            follow_playlist: false,
+        },
+    )?;
+    registry.validate_shows(tmp.path())?;
+    std::fs::write(&effect, "return function() return 4,3,2,1 end")?;
+    let changed = registry.validate_shows(tmp.path());
+    assert!(matches!(changed, Err(e) if e.to_string().contains("local score changed")));
+    Ok(())
 }

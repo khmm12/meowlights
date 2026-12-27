@@ -1,4 +1,4 @@
-//! Offline use cases shared by CLI and MCP. No network or controller operations.
+//! Studio rendering and immutable show approvals. No network or controller operations.
 mod project;
 pub mod video;
 use anyhow::{Context, Result, ensure};
@@ -113,6 +113,50 @@ impl Target {
         render.info["source"] = json!("local_show");
         Ok(render)
     }
+    pub fn prepare_local_show(
+        &self,
+        path: &Path,
+        fps: u32,
+        prefetch: Prefetch,
+    ) -> Result<Prepared> {
+        self.prepare_local_snapshot(Snapshot::load(path)?, fps, prefetch)
+    }
+    pub fn prepare_local_snapshot(
+        &self,
+        snapshot: Snapshot,
+        fps: u32,
+        prefetch: Prefetch,
+    ) -> Result<Prepared> {
+        let mut prepared = self.prepare_score(snapshot, fps, prefetch)?;
+        prepared.info["revision"] = prepared.info["score_sha256"].clone();
+        prepared.info["source"] = json!("local_show");
+        Ok(prepared)
+    }
+    fn prepare_score(&self, snapshot: Snapshot, fps: u32, prefetch: Prefetch) -> Result<Prepared> {
+        snapshot.smoke_test(&self.map, fps)?;
+        let seconds = snapshot.seconds();
+        let frames = seconds as usize * fps as usize;
+        let stride = self.map.leds() * 4;
+        let prefetch_frames = prefetch.frames(fps);
+        let bytes = snapshot.asset_bytes() + (prefetch_frames + 3) * stride;
+        let mut info = self.info.clone();
+        info["score_sha256"] = json!(snapshot.fingerprint());
+        info["format"] = json!("wrgb8");
+        info["fps"] = json!(fps);
+        info["frames"] = json!(frames);
+        info["seconds"] = json!(seconds);
+        info["wire_bytes"] = json!(frames * stride);
+        info["streaming"] = json!(true);
+        info["prefetch_frames"] = json!(prefetch_frames);
+        Ok(Prepared {
+            snapshot,
+            fps,
+            info,
+            frames,
+            prefetch_frames,
+            bytes,
+        })
+    }
     fn render_score(&self, snapshot: &Snapshot, fps: u32) -> Result<Render> {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -177,4 +221,43 @@ pub struct Render {
     pub info: Value,
     pub data: Vec<u8>,
     pub fps: u32,
+}
+
+/// A checked server approval. Projected wire bytes are not retained.
+pub struct Prepared {
+    pub snapshot: Snapshot,
+    pub fps: u32,
+    pub info: Value,
+    pub frames: usize,
+    pub prefetch_frames: usize,
+    bytes: usize,
+}
+impl Prepared {
+    /// Retained asset bytes plus prefetch and scratch frame storage.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Prefetch(u32);
+impl Default for Prefetch {
+    fn default() -> Self {
+        Self(2000)
+    }
+}
+impl Prefetch {
+    pub fn from_millis(ms: u32) -> Result<Self> {
+        ensure!(
+            (50..=10000).contains(&ms),
+            "prefetch must be between 50ms and 10s"
+        );
+        Ok(Self(ms))
+    }
+    pub fn millis(self) -> u32 {
+        self.0
+    }
+    pub fn frames(self, fps: u32) -> usize {
+        (u64::from(self.0) * u64::from(fps)).div_ceil(1000).max(2) as usize
+    }
 }

@@ -1,4 +1,4 @@
-use super::{Render, Score, Target, bounded, digest, save, video};
+use super::{Prefetch, Prepared, Render, Score, Target, bounded, digest, save, video};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_core::{Renderer, Shader, mask};
@@ -151,6 +151,14 @@ impl Project {
             "MCP video limit is 3600 frames; lower fps, shorten the show or use project CLI"
         );
         Ok(())
+    }
+    pub fn prepare(&self, target: &Target, fps: u32, prefetch: Prefetch) -> Result<Prepared> {
+        let revision = digest(&self.canonical()?);
+        let score = self.playlist.as_ref().context("project needs a playlist")?;
+        let snapshot = Snapshot::from_assets(score, &self.assets()?)?;
+        let mut prepared = target.prepare_score(snapshot, fps, prefetch)?;
+        prepared.info["revision"] = json!(revision);
+        Ok(prepared)
     }
     pub fn render(
         &self,
@@ -355,6 +363,41 @@ mod tests {
             render.info["wire_sha256"],
             "c3f25df50503c46734803b01284c4868c49586eb11f11cb8ca1d6615dc21ea42"
         );
+    }
+    #[test]
+    fn approval_retains_source_identity_and_only_bounded_frame_storage() -> Result<()> {
+        let project = Project::parse(include_bytes!("../../../examples/winter.meow.json"))?;
+        let target = Target::open(None)?;
+        let offline = project.render(&target, 30, None)?;
+        let prefetch = Prefetch::from_millis(51)?;
+        let prepared = project.prepare(&target, 30, prefetch)?;
+        for field in [
+            "map_sha256",
+            "revision",
+            "score_sha256",
+            "format",
+            "fps",
+            "frames",
+            "seconds",
+            "wire_bytes",
+        ] {
+            assert_eq!(prepared.info[field], offline.info[field], "{field}");
+        }
+        for field in ["wire_sha256", "motion", "seam_delta", "lit_fraction"] {
+            assert!(prepared.info.get(field).is_none(), "{field}");
+        }
+        assert_eq!(prepared.info["streaming"], true);
+        assert_eq!(prepared.info["prefetch_frames"], 2);
+        assert_eq!(prepared.prefetch_frames, 2);
+        assert_eq!(
+            prepared.frames,
+            offline.data.len() / (target.map.leds() * 4)
+        );
+        assert_eq!(
+            prepared.bytes(),
+            prepared.snapshot.asset_bytes() + 5 * target.map.leds() * 4
+        );
+        Ok(())
     }
     #[test]
     fn legacy_wasm_mask_keeps_hashes_and_matches_lua() {

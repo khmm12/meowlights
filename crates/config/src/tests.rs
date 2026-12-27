@@ -2,6 +2,36 @@ use super::*;
 use std::fs;
 
 #[test]
+fn prefetch_accepts_only_bounded_integer_durations_and_rounds_up() -> Result<()> {
+    let load = |value: &str| {
+        Root::parse(
+            format!("version: 1\nserver: {{prefetch: {value}}}\ndevices: {{}}\n").as_bytes(),
+        )
+    };
+    for (value, ms, fps, frames) in [
+        ("50ms", 50, 1, 2),
+        ("51ms", 51, 60, 4),
+        ("'2s'", 2000, 30, 60),
+        ("10s", 10000, 60, 600),
+        ("10000ms", 10000, 1, 10),
+    ] {
+        let server = load(value)?.server;
+        assert_eq!(server.prefetch.millis(), ms);
+        assert_eq!(server.prefetch.frames(fps), frames);
+    }
+    let default = Root::parse(b"version: 1\ndevices: {}\n")?.server;
+    assert_eq!(json!(default)["prefetch"], "2s");
+    assert!(default == load("2000ms")?.server);
+    for invalid in [
+        "0s", "49ms", "10001ms", "11s", "4294968s", "-1s", "+2s", "1.5s", "2m", "2 s", "2000",
+        "'2000'", "true", "null", "''", "[2s]",
+    ] {
+        assert!(load(invalid).is_err(), "accepted {invalid}");
+    }
+    Ok(())
+}
+
+#[test]
 fn external_rt_requires_one_playlist_and_exclusive_policy() {
     let load = |fields: &str| {
         Root::parse(format!("version: 1\ndevices:\n  fir: {{uid: test1, {fields}}}\n").as_bytes())
@@ -38,6 +68,25 @@ fn assign(if_revision: String) -> Command {
         if_revision,
     }
 }
+#[test]
+fn server_validation_can_prepare_long_tracks_without_relaxing_offline_limits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = sample(tmp.path())?;
+    let show = tmp.path().join("playlists/show.yaml");
+    fs::write(&show, fs::read_to_string(&show)?.replace("1s", "3600s"))?;
+    let config = Installation::compile(&Tree::read(&path)?)?;
+    let target = Target::open(None)?;
+    let track = &config.tracks["show"];
+    let prepared = track.prepare(&target, config.root.server.fps, config.root.server.prefetch)?;
+    assert_eq!(prepared.info["revision"], track.revision);
+    assert!(prepared.info["wire_bytes"].as_u64().unwrap() > 64 << 20);
+    assert!(prepared.bytes() < 1 << 20);
+    config.smoke_test_unassigned(&BTreeSet::new())?;
+    assert!(render(&path, "show", &target).is_err());
+    assert!(local(&path, Command::Get {}).is_err());
+    Ok(())
+}
+
 #[test]
 fn a_competing_edit_or_revocation_keeps_the_original_file() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -132,6 +181,13 @@ fn recorded_playlist_checks_original_map_and_tracks_clip_bytes() -> Result<()> {
     assert_eq!(&first.data[..8], &[40; 8]);
     assert_eq!(&first.data[240..248], &[40; 8]);
     assert!(render(&path, "show", &Target::open(None)?).is_err());
+    let installation = Installation::compile(&Tree::read(&path)?)?;
+    let track = &installation.tracks["show"];
+    let prepare = |target: &Target| track.prepare(target, 30, Prefetch::default());
+    let approved = prepare(&target)?;
+    assert_eq!(approved.info["revision"], first.info["revision"]);
+    assert_eq!(approved.info["source"], "local_show");
+    assert!(prepare(&Target::open(None)?).is_err());
     fs::write(&clip, [50; 8])?;
     assert_ne!(
         first.info["revision"],
@@ -140,6 +196,8 @@ fn recorded_playlist_checks_original_map_and_tracks_clip_bytes() -> Result<()> {
     assert!(local(&path, assign(state["revision"].as_str().unwrap().into())).is_err());
     fs::write(&clip, [50; 7])?;
     assert!(local(&path, Command::Get {}).is_err());
+    let malformed = Installation::compile(&Tree::read(&path)?)?;
+    assert!(malformed.smoke_test_unassigned(&BTreeSet::new()).is_err());
     fs::write(&clip, [50; 8])?;
     for invalid in [
         "effect: ice",
