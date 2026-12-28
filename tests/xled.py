@@ -219,8 +219,16 @@ async def run(cli, path, s):
             assert active()["session"] == show and s.sessions == first + 1
             assert {t for t, _ in s.frames} == {first + 1}
             print("PASS hot reload, failed bind rollback, retry and uninterrupted RT")
+            s.rt_faults = [503] * 100
+            wait_for("monitor retries", lambda: len(s.rt_faults) <= 96)
+            await c.set_brightness(65)
+            assert (await c.get_brightness())["value"] == 65
+            assert active()["session"] == show
             await c.set_mode("movie")
-            wait_for("yield", lambda: active()["state"] == "idle")
+            wait_for("yield", lambda: active()["state"] == "idle", timeout=3)
+            s.rt_faults = []
+            assert s.mode == "movie"
+            print("PASS brightness and manual mode override during RT monitor retries")
             await c.set_current_movie(1)
             await c.set_static_colour((4, 1, 2, 3))
             assert s.mode == "color" and s.values["led/color"]["white"] == 4

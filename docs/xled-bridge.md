@@ -62,7 +62,7 @@ Without the bridge, [manual playback](../crates/server/src/sessions.rs) acquires
 
 | Action | Expected result |
 |---|---|
-| HA selects `rt` | Acknowledge the mode write. With `follow_rt`, normal checks start the assigned show once per observed RT interval. The mode acknowledgment does not guarantee a first frame. |
+| HA selects `rt` | Acknowledge the mode write. With [follow_rt](server.md#follow_rt), a new RT observation can start the show at entry or after a monitor outage. The mode acknowledgment does not guarantee a first frame. |
 | HA changes brightness during RT | Keep the current show, token and mode. |
 | HA selects `off`, `movie`, `color` or someone presses the button | On leaving RT, read back the mode and deliver the confirmed change to the existing `Yield::Override` logic. Stop streaming without restoring over the user’s selection. |
 | `follow_playlist` or manual control | Preserve existing start conditions. Entering `rt` alone does not authorize playback. |

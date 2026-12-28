@@ -9,6 +9,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -576,10 +577,24 @@ def follow_rt(cli, path):
         s.mode = "rt"
         with cli.server(*opts):
             startup = playing(0, 1)
+            # Lose HTTP longer than the old two-GET budget. The receiver must
+            # still get frames, without a new bootstrap or a clock reset.
+            frames = len(s.frames)
+            s.rt_faults = [1.5, 1.5, 503, 503]
+            wait_for("two timeouts and two 503s", lambda: not s.rt_faults)
+            polls = len(s.mode_reads)
+            wait_for("HTTP recovery", lambda: len(s.mode_reads) > polls)
+            received = len(s.frames) - frames
+            assert received >= FPS * 3 and at("playing"), received
+            assert playing(frames, 1) == startup
+            print(f"PASS {received} UDP frames through timeouts and 503s, same RT session")
+            s.rt_faults = [503] * 100
+            wait_for("mode unavailable", lambda: len(s.rt_faults) <= 97)
+            observe(s, "off")
+            s.rt_faults = []
+            idle("off")
             observe(s, "movie")
             idle("movie")
-            observe(s, "off")
-            idle("off")
             observe(s, "playlist")
             idle("playlist", polls=9)  # Beyond the legacy playlist stability interval.
             assert s.writes == ["led/rt/frame"]
@@ -595,7 +610,11 @@ def follow_rt(cli, path):
                 "pending RT replacement",
                 lambda: cli.remote("status")["config"]["pending"] == ["fir"],
             )
+            s.rt_faults = [503] * 100
+            wait_for("stop during recovery", lambda: len(s.rt_faults) <= 97)
             target("stop", later)
+            wait_for("stopped without waiting for HTTP", lambda: at("idle"), timeout=3)
+            s.rt_faults = []
             wait_for("new RT worker", lambda: target("status")["instance"] != instance)
             idle("rt")
             assert s.writes == ["led/rt/frame"] * 2
@@ -604,9 +623,28 @@ def follow_rt(cli, path):
             idle("off")
             frames = len(s.frames)
             observe(s, "rt")
-            assert playing(frames, 3) not in (startup, later)
+            third = playing(frames, 3)
+            assert third not in (startup, later)
+            maps = s.maps
+            started = time.monotonic()
+            s.rt_faults = [503] * 100
+            wait_for("bounded RT outage", lambda: at("idle"), timeout=14)
+            elapsed = time.monotonic() - started
+            assert 9.5 <= elapsed <= 13 and 70 < len(s.rt_faults) < 97, elapsed
+            frames = len(s.frames)
+            s.rt_faults = []
+            assert playing(frames, 4) != third and s.maps == maps + 2
+            print(f"PASS RT outage bounded at {elapsed:.2f}s; verified a fresh session")
+            # A permanent HTTP error must neither be retried nor re-arm RT.
+            s.rt_faults = [400]
+            idle("rt")
+            assert not s.rt_faults and len(s.writes) == 4
+            observe(s, "off")
+            frames = len(s.frames)
+            observe(s, "rt")
+            playing(frames, 5)
         assert (s.mode, s.position) == ("rt", 1)
-        assert s.writes == ["led/rt/frame"] * 3 and s.playlist_reads == reads
+        assert s.writes == ["led/rt/frame"] * 5 and s.playlist_reads == reads
         print(
             "PASS follow_rt startup, manual exit, no playlist takeover, exact stop and shutdown"
         )

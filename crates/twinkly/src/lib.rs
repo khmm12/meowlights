@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 use control::Control;
 /// Controller returned HTTP 401. Authentication is renewed on the next mode poll.
 pub use control::Expired as SessionExpired;
+pub use control::MonitorLost;
 use meowlights_core::Layout;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -313,7 +314,7 @@ impl Connection<'_> {
                             if done.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Err(e) = control.monitor_rt(&done) {
+                            if let Err(e) = control.monitor_rt(&done, external) {
                                 stop.store(true, Ordering::Release);
                                 return Err(e.context("monitor failed"));
                             }

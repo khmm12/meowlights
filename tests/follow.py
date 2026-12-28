@@ -63,9 +63,9 @@ class WatchController(Controller):
             s.mode = mode = "movie"
         if mode == "rt" and s.frames and s.rt_faults:
             fault = s.rt_faults.pop(0)
-            if fault == "timeout":
-                # Hold the single-threaded controller past the first GET's deadline.
-                time.sleep(2)
+            if isinstance(fault, float):
+                # Hold the single-threaded controller past a GET's deadline.
+                time.sleep(fault)
                 self.close_connection = True
                 return
             if fault == "override":
@@ -97,7 +97,7 @@ class WatchServer(HTTPServer):
         self.errors: list[str] = []
         self.mode_reads: list[str] = []
         self.faults: list[int] = []
-        self.rt_faults: list[int | str] = []
+        self.rt_faults: list[int | float | str] = []
         self.mode, self.position = "playlist", 1
         self.sessions = self.maps = 0
         self.first: bytes | None = None
@@ -502,7 +502,7 @@ def monitor_recovery(cli, s, cmd):
         )
         s.header = "other-client"
         wait_for("new UDP token", lambda: s.frames[-1][0] == 3)
-        for fault in (503, "timeout"):
+        for fault in (503, 2.0):
             start = len(s.mode_reads)
             s.rt_faults = [fault]
             wait_for("injected mode error", lambda: not s.rt_faults)

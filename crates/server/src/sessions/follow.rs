@@ -3,7 +3,7 @@
 use super::{Counters, Deck, Playback, Player};
 use anyhow::{Context, Result, ensure};
 use meowlights_config::Follow;
-use meowlights_twinkly::{Controller, ReleaseFailed, SessionExpired, Yield};
+use meowlights_twinkly::{Controller, MonitorLost, ReleaseFailed, SessionExpired, Yield};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -18,7 +18,7 @@ use std::{
 enum Gate {
     #[default]
     Idle,
-    // External control: one session per observed RT interval, including at boot.
+    // Start once per observed RT interval unless the running monitor times out.
     Rt {
         latched: bool,
     },
@@ -81,6 +81,9 @@ struct State {
     draining: bool,
     mode: Option<String>,
     active: Option<Arc<Playback>>,
+    // Playback.stop also gets set by the monitor itself. Only an explicit
+    // stop must suppress recovery if it races the end of the grace period.
+    stop_requested: bool,
     release_error: Option<anyhow::Error>,
 }
 impl State {
@@ -98,12 +101,13 @@ impl State {
         }
         status
     }
-    fn stop(&self, id: &str) -> Result<Value> {
+    fn stop(&mut self, id: &str) -> Result<Value> {
         let active = self
             .active
             .as_ref()
             .filter(|p| p.id == id)
             .context("stale session")?;
+        self.stop_requested = true;
         active.stop.store(true, Release);
         Ok(self.status())
     }
@@ -297,6 +301,15 @@ fn watch(
         }
         let mut s = state.lock().unwrap();
         s.active = None;
+        let stopped = std::mem::take(&mut s.stop_requested);
+        if !stopped
+            && !s.closed
+            && result.as_ref().is_err_and(|e| e.is::<MonitorLost>())
+            && let Gate::Rt { latched } = &mut gate
+        {
+            // No blind replay: observe RT again, then run all pin/map checks.
+            *latched = false;
+        }
         // A later poll can confirm the mode, not the playlist selection. Only
         // a verified release or a new, running session supersedes that error.
         if result.is_ok() || playback.frames.load(Relaxed) > 0 {

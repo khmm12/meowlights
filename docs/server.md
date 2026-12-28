@@ -112,6 +112,8 @@ With [`follow_rt: true`](config.md#choose-an-automatic-playback-policy), MeowLig
 
 Leaving `rt` (including switching to `off`) ends the stream. MeowLights does not write or restore the controller mode or onboard playlist under this policy. The controller may leave `rt` on its own if it receives no frames.
 
+During an active stream, transient `led/mode` read failures (connection errors, timeouts, HTTP 408, 502, 503 or 504) open a 10-second retry window. UDP continues on the same clock. Checks back off from 100 ms to 1 s. A confirmed exit from `rt` stops the stream. If the window expires, the stream stops; only a fresh `rt` observation and a successful controller and map check can start a new session. This recovery does not apply to a failed startup or an explicit stop.
+
 Status shows `following: true` and `follow_rt: true` even while idle. Stopping the exact session does not disable following: MeowLights waits until it sees a non-`rt` mode and then `rt` again. The `follow_playlist` policy still waits for its own `off` → stable `playlist` edge.
 
 To keep Home Assistant polling from invalidating the playback token, connect the built-in Twinkly integration through the [XLED Bridge](xled-bridge.md). Use one HTTP port per device on a trusted network.

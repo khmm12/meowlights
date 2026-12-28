@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Authentication belongs to the lease, including between playback workers.
@@ -50,34 +50,61 @@ fn sanitized(err: ureq::Error, message: String) -> anyhow::Error {
         _ => anyhow::Error::msg(message),
     }
 }
+/// Only an established external RT stream that lost its mode monitor can
+/// restart on a fresh RT observation without an intervening mode change.
+#[derive(Debug)]
+pub struct MonitorLost;
+impl std::fmt::Display for MonitorLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RT mode unavailable for 10s")
+    }
+}
+
 pub(super) struct Http {
     base: String,
     agent: ureq::Agent,
+    timeout: Duration,
+    monitor_deadline: Option<Instant>,
 }
 impl Http {
     pub(super) fn new(ip: Ipv4Addr, port: u16, timeout: Duration) -> Self {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
-            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .build()
             .into();
         Self {
             agent,
+            timeout,
+            monitor_deadline: None,
             base: format!("http://{ip}:{port}/xled/v1/"),
         }
     }
     pub(super) fn request(&self, path: &str, body: Option<&[u8]>, token: &str) -> Result<Value> {
-        self.exchange(path, body, token, None)
+        let timeout = if body.is_some() && path == "movies/full" {
+            Duration::from_secs(30)
+        } else {
+            self.timeout
+        };
+        self.exchange(path, body, token, timeout)
     }
     fn exchange(
         &self,
         path: &str,
         body: Option<&[u8]>,
         token: &str,
-        read_timeout: Option<Duration>,
+        timeout: Duration,
     ) -> Result<Value> {
+        // All requests share the same owner. Bound bridge and renewal I/O too,
+        // including a POST issued just before the retry window closes.
+        let timeout = if let Some(deadline) = self.monitor_deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), MonitorLost);
+            timeout.min(left)
+        } else {
+            timeout
+        };
         let url = format!("{}{path}", self.base);
         let result = if let Some(bytes) = body {
             let mut req = self.agent.post(&url).header(
@@ -91,22 +118,16 @@ impl Http {
             if !token.is_empty() {
                 req = req.header("X-Auth-Token", token);
             }
-            if path == "movies/full" {
-                req = req
-                    .config()
-                    .timeout_global(Some(Duration::from_secs(30)))
-                    .build();
-            }
-            req.send(bytes)
+            req.config()
+                .timeout_global(Some(timeout))
+                .build()
+                .send(bytes)
         } else {
             let mut req = self.agent.get(&url);
-            if let Some(timeout) = read_timeout {
-                req = req.config().timeout_global(Some(timeout)).build();
-            }
             if !token.is_empty() {
                 req = req.header("X-Auth-Token", token);
             }
-            req.call()
+            req.config().timeout_global(Some(timeout)).build().call()
         };
         let mut r =
             result.map_err(|err| sanitized(err, format!("{path}: control request failed")))?;
@@ -201,7 +222,7 @@ impl<'a> Control<'a> {
     pub fn get(&mut self, path: &str) -> Result<Value> {
         self.read_with_refresh(|c| c.get_once(path))
     }
-    fn read_with_refresh<T>(&mut self, mut read: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+    fn read_with_refresh<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
         match read(self) {
             Err(e) if e.is::<Expired>() => {
                 self.session.header.clear();
@@ -215,32 +236,53 @@ impl<'a> Control<'a> {
             r => r,
         }
     }
-    // Only the active RT monitor tolerates a missed GET. Share one retry across
-    // both sides of a token rotation; never repeat login, writes or preflight.
-    pub fn monitor_rt(&mut self, done: &AtomicBool) -> Result<()> {
+    // One budget per mode check, even across a token rotation. Restrict retries
+    // to the GET itself: never replay authentication, preflight or writes.
+    pub fn monitor_rt(&mut self, done: &AtomicBool, external: bool) -> Result<()> {
+        const GET: Duration = Duration::from_millis(1100);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut backoff = Duration::from_millis(100);
         let mut retried = false;
-        self.read_with_refresh(|c| {
-            let poll = || {
-                c.http.exchange(
-                    "led/mode",
-                    None,
-                    &c.session.header,
-                    Some(Duration::from_millis(1100)),
-                )
-            };
-            let response = match poll() {
-                Err(err) if !retried && err.is::<Transient>() => {
-                    retried = true;
-                    std::thread::park_timeout(Duration::from_millis(100));
-                    if done.load(Ordering::Acquire) {
-                        return Ok(());
+        self.http.monitor_deadline = external.then_some(deadline);
+        let result = self.read_with_refresh(|c| {
+            loop {
+                let error = match c.http.exchange("led/mode", None, &c.session.header, GET) {
+                    Ok(response) => return require_mode(parse_mode(&response)?, "rt"),
+                    Err(e) if e.is::<Transient>() => e,
+                    Err(e) => return Err(e),
+                };
+                if external {
+                    // Keep the command queue responsive during backoff. A mode
+                    // command wakes the owner early for immediate readback.
+                    let delay = backoff.min(deadline.saturating_duration_since(Instant::now()));
+                    if let Some(bridge) = c.bridge.clone() {
+                        bridge.wait(c, delay);
+                    } else {
+                        std::thread::park_timeout(delay);
                     }
-                    poll()
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                } else if !retried {
+                    // Takeover retains its short retry and playlist release policy.
+                    std::thread::park_timeout(backoff);
+                } else {
+                    return Err(error);
                 }
-                result => result,
-            }?;
-            require_mode(parse_mode(&response)?, "rt")
-        })
+                if done.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if external && Instant::now() >= deadline {
+                    return Err(error);
+                }
+                retried = true;
+            }
+        });
+        self.http.monitor_deadline = None;
+        match result {
+            Err(e) if external && e.is::<Transient>() && Instant::now() >= deadline => {
+                Err(e.context(MonitorLost))
+            }
+            other => other,
+        }
     }
     pub fn identity(&self) -> Result<()> {
         self.gestalt().map(|_| ())
@@ -455,6 +497,25 @@ impl Fallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_budget_bounds_nested_reads_and_writes() {
+        // A listening socket with no responder stalls both verbs. Neither a
+        // bridge read nor a renewal POST may borrow a fresh device timeout.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut http = Http::new(Ipv4Addr::LOCALHOST, port, Duration::from_secs(2));
+        for (path, body) in [("gestalt", None), ("login", Some(b"{}".as_slice()))] {
+            let start = Instant::now();
+            http.monitor_deadline = Some(start + Duration::from_millis(100));
+            let error = http.request(path, body, "").unwrap_err();
+            assert!(error.is::<Transient>());
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+        http.monitor_deadline = Some(Instant::now());
+        let err = http.request("verify", Some(b"{}"), "").unwrap_err();
+        assert!(err.is::<MonitorLost>());
+    }
 
     #[test]
     fn selection_is_bound_to_the_entry_not_just_the_movie() {
