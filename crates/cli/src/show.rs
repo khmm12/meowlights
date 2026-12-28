@@ -1,4 +1,4 @@
-use super::{bounded, digest, export, layout, video};
+use super::{bounded, digest, layout, output::Output};
 use anyhow::{Result, ensure};
 use clap::Args;
 use meowlights_core::Layout;
@@ -35,41 +35,10 @@ pub struct Offline {
     #[command(flatten)]
     output: Output,
 }
-#[derive(Args)]
-pub struct Output {
-    /// Encode a fixed-camera MP4 to a new file
-    #[arg(long)]
-    preview: Option<PathBuf>,
-    /// Export wire frames and a manifest to a new directory
-    #[arg(long)]
-    export: Option<PathBuf>,
-}
-impl Output {
-    pub fn check(&self) -> Result<()> {
-        for path in self.preview.iter().chain(&self.export) {
-            ensure!(!path.try_exists()?, "output exists: {}", path.display());
-        }
-        ensure!(
-            self.preview.is_none() || self.preview != self.export,
-            "choose separate outputs"
-        );
-        Ok(())
-    }
-
-    pub fn write(self, map: &Layout, data: &[u8], fps: u32, info: &Value) -> Result<()> {
-        if let Some(path) = self.preview {
-            video::encode(map, data, fps, &path)?;
-        }
-        if let Some(path) = self.export {
-            export::write(&path, info, data, map.leds() * 4, fps)?;
-        }
-        Ok(())
-    }
-}
 pub fn offline(o: Offline) -> Result<Value> {
-    o.output.check()?;
+    let output = o.output.plan(None)?;
     let (map, cycle, info) = o.input.compile(|| false)?;
-    o.output.write(&map, cycle.bytes(), o.input.fps, &info)?;
+    output.write(&map, cycle.bytes(), o.input.fps, &info)?;
     Ok(info)
 }
 #[derive(Args)]

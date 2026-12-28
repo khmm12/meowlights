@@ -19,6 +19,21 @@ def run(*args, ok=True):
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
+    project = (
+        "project",
+        "examples/winter.meow.json",
+        "--fps",
+        "3",
+        "--sheet",
+        d / "sheet.jpg",
+    )
+    run(*project, "--export", d / "missing/out", ok=False)
+    assert not list(d.iterdir())
+    (d / "missing").mkdir()
+    run(*project, "--export", d / "missing/../sheet.jpg", ok=False)
+    assert not (d / "sheet.jpg").exists()
+    run(*project, "--export", d / "missing/out")
+    assert (d / "sheet.jpg").stat().st_size and (d / "missing/out/manifest.json").is_file()
     demo = Path("examples/show.json")
     info = run("show", demo, "--preview", d / "demo.mp4", "--export", d / "out")
     assert info["frames"] == 540 and info["seconds"] == 18

@@ -3,6 +3,7 @@ mod config;
 mod device;
 mod export;
 mod library;
+mod output;
 mod paths;
 mod remote;
 mod server;
@@ -10,9 +11,8 @@ mod show;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use meowlights_core::Timeline;
-use meowlights_studio::{
-    DEMO, Project, Target, Workspace, bounded, digest, layout, parent, save, video,
-};
+use meowlights_studio::{DEMO, Project, Target, Workspace, bounded, digest, layout, parent, save};
+use output::Output;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -109,12 +109,10 @@ enum Action {
         seconds: Option<u32>,
         #[arg(long, requires = "effect")]
         seed: Option<u32>,
-        #[arg(long)]
-        preview: Option<PathBuf>,
+        #[command(flatten)]
+        output: Output,
         #[arg(long)]
         sheet: Option<PathBuf>,
-        #[arg(long)]
-        export: Option<PathBuf>,
         /// Save an immutable revision without rendering it
         #[arg(long,conflicts_with_all=["preview","sheet","export","effect"])]
         import_into: Option<PathBuf>,
@@ -251,9 +249,8 @@ fn run(cmd: Action) -> Result<Value> {
             effect,
             seconds,
             seed,
-            preview,
+            output,
             sheet,
-            export,
             import_into,
         } => {
             let project = Project::parse(&bounded(&file)?)?;
@@ -263,13 +260,7 @@ fn run(cmd: Action) -> Result<Value> {
                 return Ok(info);
             }
             let target = Target::open(map.as_deref())?;
-            let mut outputs = std::collections::BTreeSet::new();
-            for path in preview.iter().chain(&sheet).chain(&export) {
-                ensure!(
-                    !path.try_exists()? && outputs.insert(path),
-                    "expected separate new output paths"
-                );
-            }
+            let output = output.plan(sheet)?;
             let render = project.render(
                 &target,
                 fps,
@@ -277,15 +268,7 @@ fn run(cmd: Action) -> Result<Value> {
                     .as_deref()
                     .map(|name| (name, seconds.unwrap_or(10), seed.unwrap_or(42))),
             )?;
-            if let Some(p) = preview {
-                video::encode(&target.map, &render.data, fps, &p)?;
-            }
-            if let Some(p) = sheet {
-                save(&p, &video::sheet(&target.map, &render.data)?)?;
-            }
-            if let Some(p) = export {
-                export::write(&p, &render.info, &render.data, target.map.leds() * 4, fps)?;
-            }
+            output.write(&target.map, &render.data, fps, &render.info)?;
             Ok(render.info)
         }
         Action::New {
@@ -317,11 +300,18 @@ fn run(cmd: Action) -> Result<Value> {
     }
 }
 fn render(o: Options, video: bool, budget: Option<u32>) -> Result<Value> {
-    ensure!(
-        !o.out.try_exists()?,
-        "output already exists: {}",
-        o.out.display()
-    );
+    let output = if video {
+        Output {
+            preview: Some(o.out.clone()),
+            export: None,
+        }
+    } else {
+        Output {
+            preview: None,
+            export: Some(o.out.clone()),
+        }
+    }
+    .plan(None)?;
     let time = Timeline::new(o.seconds, o.fps)?;
     if let Some(max) = budget {
         ensure!(
@@ -333,11 +323,7 @@ fn render(o: Options, video: bool, budget: Option<u32>) -> Result<Value> {
     let target = Target::open(o.map.as_deref())?;
     let result = target.effect(&o.effect, &bounded(&o.effect)?, o.seconds, o.fps, o.seed)?;
     let mut info = result.info;
-    if video {
-        video::encode(&target.map, &result.data, o.fps, &o.out)?;
-    } else {
-        export::write(&o.out, &info, &result.data, target.map.leds() * 4, o.fps)?;
-    }
+    output.write(&target.map, &result.data, o.fps, &info)?;
     info["output"] = json!(o.out);
     Ok(info)
 }

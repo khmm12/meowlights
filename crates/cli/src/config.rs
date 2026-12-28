@@ -1,4 +1,4 @@
-use crate::{paths, show};
+use crate::{output::Output, paths};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use meowlights_client::Client;
@@ -63,7 +63,7 @@ pub enum Action {
         #[arg(long)]
         map: Option<PathBuf>,
         #[command(flatten)]
-        output: show::Output,
+        output: Output,
     },
     /// Read the configuration and its revision without rendering playlists
     Get {
@@ -116,7 +116,7 @@ impl Action {
                 map,
                 output,
             } => {
-                output.check()?;
+                let output = output.plan(None)?;
                 let target = Target::open(map.as_deref())?;
                 let render = config::render(&local.path()?, &playlist, &target)?;
                 output.write(&target.map, &render.data, render.fps, &render.info)?;

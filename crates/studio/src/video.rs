@@ -111,6 +111,12 @@ pub fn sheet(map: &Layout, data: &[u8]) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 pub fn encode(map: &Layout, data: &[u8], fps: u32, path: &Path) -> Result<()> {
+    prepare(map, data, fps, path)?.persist_noclobber(path)?;
+    Ok(())
+}
+
+/// Encode beside the destination without publishing it yet.
+pub fn prepare(map: &Layout, data: &[u8], fps: u32, path: &Path) -> Result<NamedTempFile> {
     let lamps = project(map);
     ensure!(
         !data.is_empty() && data.len().is_multiple_of(map.leds() * 4),
@@ -174,8 +180,7 @@ pub fn encode(map: &Layout, data: &[u8], fps: u32, path: &Path) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("video writer failed"))??;
         Ok(())
     })?;
-    file.persist_noclobber(path)?;
-    Ok(())
+    Ok(file)
 }
 fn supervise(proc: &mut std::process::Child, timeout: std::time::Duration) -> Result<()> {
     let start = std::time::Instant::now();
