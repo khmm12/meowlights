@@ -102,7 +102,7 @@ fn a_competing_edit_or_revocation_keeps_the_original_file() -> Result<()> {
         assign(revision.clone()),
         |_| {},
         |_, _| Ok(()),
-        || anyhow::bail!("revoked"),
+        |_| anyhow::bail!("revoked"),
     );
     assert!(matches!(denied,Err(e) if e.to_string()=="revoked"));
     let changed = transaction(
@@ -116,7 +116,7 @@ fn a_competing_edit_or_revocation_keeps_the_original_file() -> Result<()> {
             )?;
             Ok(())
         },
-        || Ok(()),
+        |_| Ok(()),
     );
     assert!(matches!(changed,Err(e) if e.to_string().contains("changed during edit")));
     assert!(local(&path, assign(revision)).is_err());

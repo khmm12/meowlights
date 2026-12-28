@@ -288,12 +288,12 @@ pub fn check(path: &Path) -> Result<Value> {
     Ok(config.describe(false))
 }
 pub fn local(path: &Path, command: Command) -> Result<Value> {
-    let config = tree::transaction(
+    let (config, _) = tree::transaction(
         path,
         command,
         |_| {},
         |_, config| config.rehearse(),
-        || Ok(()),
+        |_| Ok(()),
     )?;
     Ok(config.describe(false))
 }

@@ -616,13 +616,51 @@ def follow_rt(cli, path):
         with cli.server(*opts, pair=False):
             wait_for(
                 "RT preflight layout mismatch",
-                lambda: s.maps > baseline[0]
-                and b"ordered layout mismatch" in (cli.root / "server.log").read_bytes(),
+                lambda: (
+                    s.maps > baseline[0]
+                    and b"ordered layout mismatch" in (cli.root / "server.log").read_bytes()
+                ),
             )
             idle("rt")
         assert (s.mode, s.position) == ("rt", 1)
         assert (len(s.writes), len(s.frames)) == baseline[1:] and s.playlist_reads == reads
         print("PASS follow_rt fails closed on a preflight layout mismatch")
+
+
+def broken_enrollment(cli, path):
+    cli.admin("init", "--config", path, "--tls")
+    with cli.server("--config", path):
+        original = path.read_text()
+        active = cli.remote("status")["config"]["revision"]
+        registry = cli.state / "devices.json"
+        registry.write_text("{")
+        wait_for("bad registry", lambda: cli.remote("status")["config"]["reload_failed"])
+        path.write_text(original + "# pending edit\n")
+        current = cli.run("config", "get", "--profile", cli.profile)
+        assert current["revision"] == cli.run("config", "get", "--config", path)["revision"]
+        assert current["revision"] != active == current["runtime"]["revision"]
+        assert current["runtime"]["reload_failed"]
+        api(
+            cli.profile,
+            409,
+            action="assign",
+            id="fir",
+            playlist="summer",
+            if_revision=current["revision"],
+        )
+        assert path.read_text() == original + "# pending edit\n"
+        path.write_text(original.replace("read_only: false", "read_only: true"))
+        wait_for("read-only latch", lambda: cli.remote("status")["config"]["read_only"])
+        path.write_text(original)
+        registry.unlink()
+        wait_for(
+            "registry recovery", lambda: not cli.remote("status")["config"]["reload_failed"]
+        )
+        assert cli.run("config", "get", "--profile", cli.profile)["read_only"]
+        api(
+            cli.profile, 403, action="assign", id="fir", playlist="summer", if_revision=active
+        )
+    print("PASS YAML reads and read-only latch survive enrollment failure")
 
 
 def long_playlist(cli, path):
@@ -638,6 +676,8 @@ def long_playlist(cli, path):
 
 
 if __name__ == "__main__":
+    with sandbox() as (cli, path):
+        broken_enrollment(cli, path)
     with sandbox() as (cli, path):
         long_playlist(cli, path)
     with sandbox() as (cli, path):

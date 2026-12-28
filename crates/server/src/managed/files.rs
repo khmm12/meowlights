@@ -62,14 +62,12 @@ impl Files {
             self.locked.store(true, Ordering::Release);
         }
     }
-    fn policy(&self, tree: &Tree) -> Result<()> {
-        let root = tree.root()?;
-        self.observe(&root);
+    fn policy(&self, tree: &Tree, root: &config::Root) -> Result<()> {
         // A server-side edit cannot loosen policy, change listeners/clocks,
         // or silently introduce newly edited executable code into an auto-show.
         let changed_code =
             root.devices.values().any(|b| b.follow().is_some()) && tree.code_hash() != self.code;
-        let restart = root.server != self.startup || groups(&root) != self.groups || changed_code;
+        let restart = root.server != self.startup || groups(root) != self.groups || changed_code;
         self.restart.store(restart, Ordering::Release);
         ensure!(
             !restart,
@@ -255,6 +253,8 @@ impl Managed {
         desired: &mut Desired,
     ) -> Result<()> {
         let tree = Tree::read(&files.path)?;
+        let root = tree.root()?;
+        files.observe(&root);
         let (pins, registry) = enrollment(svc)?;
         let hash = tree.revision() + &pins;
         if hash == desired.hash {
@@ -263,7 +263,7 @@ impl Managed {
             files.report.write().unwrap()["pending"] = pending;
             return Ok(());
         }
-        files.policy(&tree)?;
+        files.policy(&tree, &root)?;
         let config = Installation::compile(&tree)?;
         let entries = self.build_files(svc, &config, &registry)?;
         let listeners = files
@@ -297,27 +297,24 @@ impl Managed {
             return Err(ConfigError::Forbidden);
         }
         let conflict = |_| ConfigError::Conflict;
-        let (pins, registry) = enrollment(svc).map_err(conflict)?;
-        let mut entries = None;
-        let result = config::transaction(
+        let (result, prepared) = config::transaction(
             &files.path,
             cmd,
             |root| files.observe(root),
             |tree, config| {
-                files.policy(tree)?;
-                entries = Some((
-                    self.build_files(svc, config, &registry)?,
-                    files
-                        .listeners
-                        .lock()
-                        .unwrap()
-                        .prepare(&config.root, &files.restart)?,
-                ));
-                Ok(())
+                files.policy(tree, &config.root)?;
+                let (pins, registry) = enrollment(svc)?;
+                let entries = self.build_files(svc, config, &registry)?;
+                let listeners = files
+                    .listeners
+                    .lock()
+                    .unwrap()
+                    .prepare(&config.root, &files.restart)?;
+                Ok((pins, registry, entries, listeners))
             },
-            || {
+            |(pins, ..)| {
                 ensure!(
-                    enrollment(svc)?.0 == pins
+                    enrollment(svc)?.0 == *pins
                         && !files.locked.load(Ordering::Acquire)
                         && !svc.shutdown.load(Ordering::Acquire)
                         && auth::active(&svc.state, grant),
@@ -327,7 +324,7 @@ impl Managed {
             },
         )
         .map_err(conflict)?;
-        if let Some((entries, listeners)) = entries {
+        if let Some((pins, registry, entries, listeners)) = prepared {
             let hash = result.revision.clone() + &pins;
             self.install(
                 svc,
@@ -358,10 +355,12 @@ fn prefetch_changes_require_restart_but_equivalent_durations_do_not() -> Result<
     write("2s")?;
     let files = Files::open(path.clone(), false)?;
     write("2000ms")?;
-    files.policy(&Tree::read(&path)?)?;
+    let tree = Tree::read(&path)?;
+    files.policy(&tree, &tree.root()?)?;
     assert_eq!(files.status()["restart_required"], false);
     write("75ms")?;
-    assert!(files.policy(&Tree::read(&path)?).is_err());
+    let tree = Tree::read(&path)?;
+    assert!(files.policy(&tree, &tree.root()?).is_err());
     assert_eq!(files.status()["restart_required"], true);
     Ok(())
 }

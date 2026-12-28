@@ -140,18 +140,18 @@ fn writer(path: &Path) -> Result<Writer> {
 /// Reads observe and compile the tree. Only edits prepare a candidate.
 /// Recheck the original bytes and operator before publishing a single file.
 /// Other editors should take the same lock.
-pub fn transaction(
+pub fn transaction<T>(
     path: &Path,
     cmd: Command,
     observe: impl Fn(&Root),
-    prepare: impl FnOnce(&Tree, &Installation) -> Result<()>,
-    authorize: impl FnOnce() -> Result<()>,
-) -> Result<Installation> {
+    prepare: impl FnOnce(&Tree, &Installation) -> Result<T>,
+    authorize: impl FnOnce(&T) -> Result<()>,
+) -> Result<(Installation, Option<T>)> {
     let mut tree = Tree::read(path)?;
     observe(&tree.root()?);
     let before = Installation::compile(&tree)?;
     if matches!(cmd, Command::Get {}) {
-        return Ok(before);
+        return Ok((before, None));
     }
     ensure!(!before.root.server.read_only, "read-only configuration");
     let _writer = writer(path)?;
@@ -198,7 +198,7 @@ pub fn transaction(
     );
     drop(before);
     let next = Installation::compile(&tree)?;
-    prepare(&tree, &next)?;
+    let prepared = prepare(&tree, &next)?;
     let dir = parent(&dest);
     #[cfg(unix)]
     let directory = File::open(dir)?;
@@ -218,9 +218,9 @@ pub fn transaction(
         current.revision() == expected,
         "configuration changed during edit"
     );
-    authorize()?;
+    authorize(&prepared)?;
     out.persist(dest.as_path())?;
     #[cfg(unix)]
     let next = next.record_sync(directory.sync_all());
-    Ok(next)
+    Ok((next, Some(prepared)))
 }
