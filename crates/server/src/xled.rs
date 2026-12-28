@@ -57,8 +57,36 @@ impl Route {
 }
 
 struct Listener {
+    socket: Option<TcpListener>,
     slot: Slot,
     handle: Handle<std::net::SocketAddr>,
+}
+
+impl Listener {
+    fn start(&mut self, addr: Address) {
+        let Some(socket) = self.socket.take() else {
+            return;
+        };
+        let app = Router::new()
+            .route("/xled/v1/{*path}", any(http::request))
+            .with_state(self.slot.clone());
+        let shutdown = self.handle.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let mut server = axum_server::from_tcp(socket)?.handle(shutdown);
+                server
+                    .http_builder()
+                    .http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(5));
+                server.serve(app.into_make_service()).await
+            }
+            .await;
+            if let Err(e) = result {
+                eprintln!("XLED {addr}: {e}");
+            }
+        });
+    }
 }
 
 impl Drop for Listener {
@@ -101,27 +129,14 @@ impl Listeners {
     pub fn install(&mut self, plan: Plan) {
         for (addr, socket) in plan.sockets {
             let slot = Arc::new(RwLock::new(Route::new(plan.desired[&addr].clone())));
-            let app = Router::new()
-                .route("/xled/v1/{*path}", any(http::request))
-                .with_state(slot.clone());
-            let handle = Handle::new();
-            let shutdown = handle.clone();
-            tokio::spawn(async move {
-                let result = async {
-                    let mut server = axum_server::from_tcp(socket)?.handle(shutdown);
-                    server
-                        .http_builder()
-                        .http1()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(5));
-                    server.serve(app.into_make_service()).await
-                }
-                .await;
-                if let Err(e) = result {
-                    eprintln!("XLED {addr}: {e}");
-                }
-            });
-            self.0.insert(addr, Listener { slot, handle });
+            self.0.insert(
+                addr,
+                Listener {
+                    slot,
+                    handle: Handle::new(),
+                    socket: Some(socket),
+                },
+            );
         }
         self.0.retain(|addr, listener| {
             let Some(uid) = plan.desired.get(addr) else {
@@ -137,7 +152,7 @@ impl Listeners {
     }
 
     pub fn reconcile<'a>(
-        &self,
+        &mut self,
         outputs: impl Iterator<Item = (&'a str, &'a str, &'a Arc<Output>)>,
     ) -> BTreeSet<&'a str> {
         let mut routes: Vec<_> = self
@@ -159,30 +174,39 @@ impl Listeners {
         for route in routes {
             *route.output.write().unwrap() = Weak::new();
         }
+        // Binding already accepts TCP connections. Serve their first request
+        // only after the new route has an authoritative attachment result.
+        for (addr, listener) in &mut self.0 {
+            listener.start(*addr);
+        }
         pending
     }
 }
 
-#[test]
-fn busy_player_preserves_only_an_already_attached_route() -> Result<()> {
+#[tokio::test]
+async fn busy_player_preserves_only_an_already_attached_route() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = crate::Service::open(crate::tests::settings(dir.path()), Arc::default())?;
     let output = &service.outputs[0];
-    let route = Route::new("fixture".into());
-    let listeners = Listeners(BTreeMap::from([(
-        "127.0.0.1:7501".parse()?,
-        Listener {
-            slot: Arc::new(RwLock::new(route.clone())),
-            handle: Handle::new(),
-        },
-    )]));
-    let reconcile = || listeners.reconcile(std::iter::once(("fir", "fixture", output)));
+    let socket = TcpListener::bind("127.0.0.1:0")?;
+    socket.set_nonblocking(true)?;
+    let addr = Address::new(std::net::Ipv4Addr::LOCALHOST, socket.local_addr()?.port());
+    let mut listeners = Listeners::default();
+    listeners.install(Plan {
+        desired: BTreeMap::from([(addr, "fixture".into())]),
+        sockets: BTreeMap::from([(addr, socket)]),
+    });
+    // The port is reserved but requests cannot see an uninitialized route.
+    assert!(listeners.0[&addr].socket.is_some());
+    let route = listeners.0[&addr].slot.read().unwrap().clone();
+    let mut reconcile = || listeners.reconcile(std::iter::once(("fir", "fixture", output)));
     let _busy = output.player.lock().unwrap();
     assert_eq!(reconcile(), BTreeSet::from(["fir"]));
     assert!(route.output.read().unwrap().upgrade().is_none());
     *route.output.write().unwrap() = Arc::downgrade(output);
     assert!(reconcile().is_empty());
     assert!(route.output.read().unwrap().ptr_eq(&Arc::downgrade(output)));
+    assert!(listeners.0[&addr].socket.is_none());
     listeners.reconcile(std::iter::empty());
     assert!(route.output.read().unwrap().upgrade().is_none());
     Ok(())
