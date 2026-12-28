@@ -144,17 +144,21 @@ async def run(cli, path, s):
             await raw(port, "reset", 404, token, {})
             await raw(port, "led/mode", 400, token, {"mode": "invalid"})
             await raw(port, "led/out/brightness", 400, token, {"value": 300, "type": "A"})
-            # Block the owner after it has started a read. A queued write
-            # must expire before this read completes, without reaching the lamp.
+            # Occupy the owner and all 15 remaining HTTP permits. Expired
+            # writes must free queue capacity before the slow read returns.
             slow = asyncio.create_task(raw(port, "led/color", 200, token))
             async with asyncio.timeout(3):
                 while not getattr(s, "read_started", False):
                     await asyncio.sleep(0.01)
             before = len(s.writes)
-            await raw(port, "led/out/brightness", 503, token, {"value": 35, "type": "A"})
+            await asyncio.gather(
+                *(
+                    raw(port, "led/out/brightness", 503, token, {"value": 35, "type": "A"})
+                    for _ in range(15)
+                )
+            )
             assert not slow.done()
-            await slow
-            await a.get_mode()
+            await asyncio.gather(slow, *(raw(port, "led/mode", 200, token) for _ in range(2)))
             assert len(s.writes) == before
             await a.set_mode("movie")
             await a.set_mode("rt")

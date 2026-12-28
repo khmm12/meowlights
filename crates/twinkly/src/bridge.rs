@@ -72,7 +72,10 @@ impl Control<'_> {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut Control<'_>) -> bool + Send>;
+struct Job {
+    deadline: Instant,
+    run: Box<dyn FnOnce(&mut Control<'_>) -> bool + Send>,
+}
 
 #[derive(Default)]
 struct Queue {
@@ -89,23 +92,34 @@ impl Bridge {
     pub fn submit<T: Send + 'static>(
         &self,
         command: Command,
+        deadline: Instant,
         context: T,
-        current: impl FnOnce(&T) -> bool + Send + 'static,
+        begin: impl FnOnce(&T) -> bool + Send + 'static,
         reply: impl FnOnce(T, Result<Value>) + Send + 'static,
     ) -> Option<Command> {
         let mut queue = self.0.lock().unwrap();
         if queue.owner.is_none() {
             return Some(command);
         }
-        if queue.pending.len() < 16 {
-            queue.pending.push_back(Box::new(move |control| {
-                if !current(&context) {
-                    return false;
-                }
-                let changed = matches!(command, Command::Mode(_));
-                reply(context, control.execute(command));
-                changed
-            }));
+        // The owner can be inside device I/O long after HTTP callers time
+        // out. Reclaim their slots without claiming or executing any job.
+        const CAPACITY: usize = 16;
+        if queue.pending.len() == CAPACITY {
+            let now = Instant::now();
+            queue.pending.retain(|job| job.deadline > now);
+        }
+        if queue.pending.len() < CAPACITY {
+            queue.pending.push_back(Job {
+                deadline,
+                run: Box::new(move |control| {
+                    if !begin(&context) {
+                        return false;
+                    }
+                    let changed = matches!(command, Command::Mode(_));
+                    reply(context, control.execute(command));
+                    changed
+                }),
+            });
             queue.owner.as_ref().unwrap().unpark();
         }
         None
@@ -120,7 +134,7 @@ impl Bridge {
             drop(queue);
             let parked = job.is_none();
             let stop = match job {
-                Some(run) => run(control),
+                Some(job) => Instant::now() < job.deadline && (job.run)(control),
                 None => {
                     thread::park_timeout(left);
                     false
@@ -160,4 +174,33 @@ impl Connection<'_> {
             thread::park_timeout(duration);
         }
     }
+}
+
+#[test]
+fn full_queue_reclaims_only_expired_jobs_without_claiming_them() {
+    use std::sync::mpsc;
+    let bridge = Bridge::default();
+    bridge.0.lock().unwrap().owner = Some(thread::current());
+    let future = Instant::now() + Duration::from_secs(60);
+    let submit = |deadline| {
+        let (tx, rx) = mpsc::channel::<()>();
+        assert!(
+            bridge
+                .submit(
+                    Command::Read(Property::Mode),
+                    deadline,
+                    tx,
+                    |_| panic!("capacity check must not start a command"),
+                    |_, _| unreachable!()
+                )
+                .is_none()
+        );
+        rx
+    };
+    let expired = submit(Instant::now());
+    let live: Vec<_> = (0..16).map(|_| submit(future)).collect();
+    use mpsc::TryRecvError::{Disconnected, Empty};
+    assert_eq!(expired.try_recv(), Err(Disconnected));
+    assert_eq!(submit(future).try_recv(), Err(Disconnected));
+    assert!(live.iter().all(|rx| rx.try_recv() == Err(Empty)));
 }

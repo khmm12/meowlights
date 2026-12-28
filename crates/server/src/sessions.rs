@@ -202,6 +202,7 @@ impl Player {
     pub(crate) fn submit(
         &mut self,
         command: Command,
+        deadline: Instant,
         begin: impl FnOnce() -> bool + Send + 'static,
         tx: oneshot::Sender<Result<Value>>,
     ) -> Option<Command> {
@@ -216,7 +217,7 @@ impl Player {
             };
             let totals = self.totals.clone();
             tokio::task::spawn_blocking(move || {
-                if !tx.is_closed() && begin() {
+                if !tx.is_closed() && Instant::now() < deadline && begin() {
                     let result = controller
                         .connect_counted(&totals.reauthentications)
                         .execute(command);
@@ -228,6 +229,7 @@ impl Player {
         } else {
             self.bridge.submit(
                 command,
+                deadline,
                 tx,
                 move |tx| !tx.is_closed() && begin(),
                 |tx, result| {

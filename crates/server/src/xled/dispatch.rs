@@ -32,12 +32,8 @@ impl Route {
                 let (claim, started) = oneshot::channel();
                 let (tx, reply) = oneshot::channel();
                 let route = self.clone();
-                let begin = move || {
-                    route.current.load(Ordering::Acquire)
-                        && Instant::now() < deadline
-                        && claim.send(()).is_ok()
-                };
-                match player.submit(command, begin, tx) {
+                let begin = move || route.current.load(Ordering::Acquire) && claim.send(()).is_ok();
+                match player.submit(command, deadline, begin, tx) {
                     None => break (started, reply),
                     Some(pending) => command = pending,
                 }
