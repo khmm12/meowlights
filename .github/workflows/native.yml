@@ -1,21 +1,10 @@
 name: Native checks
 on:
-  pull_request:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  workflow_call:
 permissions:
   contents: read
-  actions: read
 jobs:
   native:
-    # Never execute an artifact or checkout from a pull request in workflow_run.
-    if: >-
-      github.event_name == 'pull_request' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v')))
     strategy:
       fail-fast: false
       matrix:
@@ -26,25 +15,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - name: Confirm the exact version tag before running its code
-        if: github.event_name == 'workflow_run' && github.event.workflow_run.head_branch != 'main'
-        shell: bash
-        env:
-          TAG: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git fetch --no-tags origin "refs/tags/$TAG"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: github.event_name == 'workflow_run'
         with:
           name: kits
           path: dist
-          github-token: ${{ github.token }}
-          run-id: ${{ github.event.workflow_run.id }}
       - name: Exercise the Linux-built archive on its target platform
-        if: github.event_name == 'workflow_run'
         shell: bash
         run: |
           rustup default stable

@@ -1,6 +1,6 @@
 version: 2
 project_name: meowlights
-# Build the same kits on PRs and tags. Only the gated release job can publish.
+# Only the release workflow publishes the tested kits.
 release:
   disable: true
 snapshot:

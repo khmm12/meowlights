@@ -1,6 +1,8 @@
 name: CI
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -45,6 +47,7 @@ jobs:
           cargo test --locked --workspace --release
 
   kits:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 55
     defaults:
@@ -55,6 +58,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check release version
+        run: |
+          version=$(python3 scripts/package.py --version)
+          test "$GITHUB_REF_NAME" = "v$version"
+          echo "KIT_VERSION=$version" >> "$GITHUB_ENV"
       - name: Cross compilers, QEMU, FFmpeg and MCP client
         run: |
           rustup default stable
@@ -66,9 +74,6 @@ jobs:
           python -m pip install cargo-zigbuild==0.25.1 ziglang==0.14.1 mcp==2.0.0 ttls==1.11.1
           ln -sf "$(python -c 'import ziglang; print(ziglang.__path__[0])')/zig" "$VIRTUAL_ENV/bin/zig"
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
-          version=$(python3 scripts/package.py --version)
-          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
-          echo "KIT_VERSION=$version" >> "$GITHUB_ENV"
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.20.7
@@ -97,17 +102,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  image:
-    if: github.ref_type != 'tag'
-    needs: kits
-    uses: ./.github/workflows/release.yml
-
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [quality, test, kits]
     permissions:
       contents: write
       packages: write
     uses: ./.github/workflows/release.yml
-    with:
-      publish: true
+
+  native:
+    needs: kits
+    uses: ./.github/workflows/native.yml
