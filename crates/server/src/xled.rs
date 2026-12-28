@@ -8,7 +8,7 @@ use axum::{Router, routing::any};
 use axum_server::Handle;
 use meowlights_config::{Root, overlaps};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{SocketAddrV4, TcpListener},
     sync::{
         Arc, Mutex, RwLock, Weak,
@@ -39,6 +39,18 @@ impl Route {
             output: RwLock::default(),
         })
     }
+    fn attach(&self, output: &Arc<Output>) -> bool {
+        let next = Arc::downgrade(output);
+        let mut attached = self.output.write().unwrap();
+        let ready = match output.player.try_lock() {
+            Ok(mut player) => player.enable_bridge(&output.deck).is_ok(),
+            // A busy player can retain a confirmed route, never gain a new one.
+            Err(_) => attached.ptr_eq(&next),
+        };
+        *attached = if ready { next } else { Weak::new() };
+        ready
+    }
+
     fn revoke(&self) {
         self.current.store(false, Ordering::Release);
     }
@@ -124,17 +136,54 @@ impl Listeners {
         });
     }
 
-    pub fn attach(&self, outputs: &BTreeMap<&str, &Arc<Output>>) {
-        for listener in self.0.values() {
-            let route = listener.slot.read().unwrap();
-            *route.output.write().unwrap() = outputs
-                .get(route.uid.as_str())
-                .map(|output| Arc::downgrade(output))
-                .unwrap_or_default();
+    pub fn reconcile<'a>(
+        &self,
+        outputs: impl Iterator<Item = (&'a str, &'a str, &'a Arc<Output>)>,
+    ) -> BTreeSet<&'a str> {
+        let mut routes: Vec<_> = self
+            .0
+            .values()
+            .map(|listener| listener.slot.read().unwrap())
+            .collect();
+        let mut pending = BTreeSet::new();
+        for (id, uid, output) in outputs {
+            if let Some(index) = routes.iter().position(|r| r.uid == uid) {
+                let route = routes.swap_remove(index);
+                if !route.attach(output) {
+                    pending.insert(id);
+                }
+            } else if let Ok(mut player) = output.player.try_lock() {
+                player.disable_bridge();
+            }
         }
+        for route in routes {
+            *route.output.write().unwrap() = Weak::new();
+        }
+        pending
     }
+}
 
-    pub fn enabled(&self, uid: &str) -> bool {
-        self.0.values().any(|l| l.slot.read().unwrap().uid == uid)
-    }
+#[test]
+fn busy_player_preserves_only_an_already_attached_route() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = crate::Service::open(crate::tests::settings(dir.path()), Arc::default())?;
+    let output = &service.outputs[0];
+    let route = Route::new("fixture".into());
+    let listeners = Listeners(BTreeMap::from([(
+        "127.0.0.1:7501".parse()?,
+        Listener {
+            slot: Arc::new(RwLock::new(route.clone())),
+            handle: Handle::new(),
+        },
+    )]));
+    let reconcile = || listeners.reconcile(std::iter::once(("fir", "fixture", output)));
+    let _busy = output.player.lock().unwrap();
+    assert_eq!(reconcile(), BTreeSet::from(["fir"]));
+    assert!(route.output.read().unwrap().upgrade().is_none());
+    *route.output.write().unwrap() = Arc::downgrade(output);
+    assert!(reconcile().is_empty());
+    assert!(route.output.read().unwrap().ptr_eq(&Arc::downgrade(output)));
+    listeners.reconcile(std::iter::empty());
+    assert!(route.output.read().unwrap().upgrade().is_none());
+    Ok(())
 }

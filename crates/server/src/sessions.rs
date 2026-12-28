@@ -172,24 +172,28 @@ impl Player {
         self.manual = Some(Arc::new(Mutex::new(controller)));
     }
 
-    // Only manual outputs need an idle controller separate from a follower.
-    pub fn enable_bridge(&mut self, deck: &Deck, enabled: bool) -> Result<()> {
-        if self.following.is_some() || self.closed {
-            return Ok(());
-        }
+    fn reap_manual(&mut self) {
         if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
             self.finish();
         }
+    }
+
+    pub fn disable_bridge(&mut self) {
+        self.reap_manual();
         if self.active.is_none() {
-            if !enabled {
-                self.manual = None;
-            } else if self.manual.is_none() {
-                let owner = Controller::acquire(
-                    deck.device.as_deref().context("missing pin")?,
-                    &deck.library.target.map,
-                )?;
-                self.adopt(owner);
-            }
+            self.manual = None;
+        }
+    }
+
+    // Only manual outputs need an idle controller separate from a follower.
+    pub fn enable_bridge(&mut self, deck: &Deck) -> Result<()> {
+        ensure!(!self.closed, "closed player");
+        self.reap_manual();
+        if !self.holds_controller() && self.active.is_none() {
+            self.adopt(Controller::acquire(
+                deck.device.as_deref().context("missing pin")?,
+                &deck.library.target.map,
+            )?);
         }
         Ok(())
     }
@@ -201,9 +205,7 @@ impl Player {
         begin: impl FnOnce() -> bool + Send + 'static,
         tx: oneshot::Sender<Result<Value>>,
     ) -> Option<Command> {
-        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
-            self.finish();
-        }
+        self.reap_manual();
         if self.active.is_none()
             && !self.closed
             && !self.draining
@@ -287,9 +289,7 @@ impl Player {
     }
     pub(crate) fn seal_group(players: &mut [std::sync::MutexGuard<'_, Player>]) -> bool {
         for p in players.iter_mut() {
-            if p.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
-                p.finish();
-            }
+            p.reap_manual();
             if p.active.is_some()
                 || p.release_uncertain
                 || p.manual
@@ -303,9 +303,7 @@ impl Player {
     }
     // Called under the same mutex as start. Old snapshots cannot start again.
     pub(crate) fn retire_if_idle(&mut self, owner: &mut Option<FollowLease>) -> Result<bool> {
-        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
-            self.finish();
-        }
+        self.reap_manual();
         if self.active.is_some()
             || self.release_uncertain
             || self
@@ -356,9 +354,7 @@ impl Player {
         if let Some(follower) = &self.following {
             return follower.status();
         }
-        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
-            self.finish();
-        }
+        self.reap_manual();
         let mut status = if let Some(s) = &self.active {
             s.playback.status()
         } else {

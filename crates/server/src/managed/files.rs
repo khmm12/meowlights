@@ -203,31 +203,26 @@ impl Managed {
         config.smoke_test_unassigned(&rehearsed)?;
         Ok(next)
     }
-    fn report_files(&self, files: &Files, desired: &Desired) {
+    fn reconcile_files(&self, svc: &Service, files: &Files, desired: &Desired) -> Value {
+        self.apply(svc, &desired.entries);
         let running = self.running.read().unwrap();
-        let mut pending = BTreeSet::new();
-        let listeners = files.listeners.lock().unwrap();
-        let mut ready = BTreeMap::new();
-        for (id, entry) in running.iter() {
-            let Some(uid) = entry.config.uid() else {
-                continue;
-            };
-            let enabled = listeners.enabled(uid);
-            if let Ok(mut player) = entry.output.player.try_lock()
-                && player.enable_bridge(&entry.output.deck, enabled).is_err()
-            {
-                pending.insert(id);
-                continue;
-            }
-            if enabled {
-                ready.insert(uid, &entry.output);
-            }
-        }
-        listeners.attach(&ready);
-        for (id, e) in &desired.entries {
+        let pending = files.listeners.lock().unwrap().reconcile(
+            running
+                .iter()
+                .filter_map(|(id, entry)| Some((id.as_str(), entry.config.uid()?, &entry.output))),
+        );
+        Self::pending(&running, &desired.entries, pending)
+    }
+
+    fn pending<'a>(
+        running: &'a Entries,
+        desired: &'a Entries,
+        mut pending: BTreeSet<&'a str>,
+    ) -> Value {
+        for (id, entry) in desired {
             if running
                 .get(id)
-                .is_none_or(|o| !Arc::ptr_eq(&o.output, &e.output))
+                .is_none_or(|old| !Arc::ptr_eq(&old.output, &entry.output))
             {
                 pending.insert(id);
             }
@@ -235,10 +230,10 @@ impl Managed {
         pending.extend(
             running
                 .keys()
-                .filter(|id| !desired.entries.contains_key(*id)),
+                .filter(|id| !desired.contains_key(*id))
+                .map(String::as_str),
         );
-        let mut summary = files.report.write().unwrap();
-        summary["pending"] = json!(pending);
+        json!(pending)
     }
     fn install(
         &self,
@@ -263,10 +258,9 @@ impl Managed {
             .collect();
         files.listeners.lock().unwrap().install(listeners);
         *desired = plan;
+        let pending = self.reconcile_files(svc, files, desired);
         *files.report.write().unwrap() =
-            json!({"revision":config.revision,"needs_enrollment":missing,"pending":[]});
-        self.apply(svc, &desired.entries);
-        self.report_files(files, desired);
+            json!({"revision":config.revision,"needs_enrollment":missing,"pending":pending});
     }
     pub(super) fn reload_files(
         &self,
@@ -279,8 +273,8 @@ impl Managed {
         let hash = tree.revision() + &pins;
         if hash == desired.hash {
             files.restart.store(false, Ordering::Release);
-            self.apply(svc, &desired.entries);
-            self.report_files(files, desired);
+            let pending = self.reconcile_files(svc, files, desired);
+            files.report.write().unwrap()["pending"] = pending;
             return Ok(());
         }
         files.policy(&tree)?;

@@ -2,7 +2,7 @@ use super::*;
 use axum::http::StatusCode as Code;
 use std::{fs, path::Path};
 
-fn settings(dir: &Path) -> Settings {
+pub(super) fn settings(dir: &Path) -> Settings {
     Settings {
         state: dir.into(),
         rig: None,
