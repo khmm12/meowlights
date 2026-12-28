@@ -266,8 +266,8 @@ impl Installation {
             Ok(())
         })
     }
-    pub fn rehearse(&self, assigned: &BTreeSet<&str>) -> Result<()> {
-        self.validate_unassigned(assigned, |track, target| {
+    fn rehearse(&self) -> Result<()> {
+        self.validate_unassigned(&BTreeSet::new(), |track, target| {
             track.render(target, self.root.server.fps)?;
             Ok(())
         })
@@ -281,12 +281,18 @@ pub fn render(path: &Path, playlist: &str, target: &Target) -> Result<Render> {
         .context("unknown playlist")?
         .render(target, config.root.server.fps)
 }
+/// Run a complete offline rehearsal, including effect and recording validation.
+pub fn check(path: &Path) -> Result<Value> {
+    let config = Installation::compile(&Tree::read(path)?)?;
+    config.rehearse()?;
+    Ok(config.describe(false))
+}
 pub fn local(path: &Path, command: Command) -> Result<Value> {
     let config = tree::transaction(
         path,
         command,
         |_| {},
-        |_, config| config.rehearse(&BTreeSet::new()),
+        |_, config| config.rehearse(),
         || Ok(()),
     )?;
     Ok(config.describe(false))

@@ -625,7 +625,21 @@ def follow_rt(cli, path):
         print("PASS follow_rt fails closed on a preflight layout mismatch")
 
 
+def long_playlist(cli, path):
+    path.write_text(path.read_text().replace("fps: 16", "fps: 60"))
+    score = path.parent / "playlists/winter.yaml"
+    score.write_text("version: 1\nscenes:\n  - effect: red\n    duration: 3600s\n")
+    revision = cli.run("config", "get", "--config", path)["revision"]
+    cli.run("config", "check", "--config", path, bad=True)
+    cli.admin("init", "--config", path)
+    with cli.server("--config", path):
+        assert cli.run("config", "get", "--profile", cli.profile)["revision"] == revision
+    print("PASS local and remote get agree beyond the offline render limit")
+
+
 if __name__ == "__main__":
+    with sandbox() as (cli, path):
+        long_playlist(cli, path)
     with sandbox() as (cli, path):
         local(cli, path)
         connected(cli, path)

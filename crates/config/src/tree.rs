@@ -137,8 +137,9 @@ fn writer(path: &Path) -> Result<Writer> {
     f.try_lock().context("another config writer is active")?;
     Ok(Writer(f))
 }
-/// Validate the candidate in memory. Publish one file only after rechecking the
-/// original bytes and the operator. Other editors should take the same lock.
+/// Reads observe and compile the tree. Only edits prepare a candidate.
+/// Recheck the original bytes and operator before publishing a single file.
+/// Other editors should take the same lock.
 pub fn transaction(
     path: &Path,
     cmd: Command,
@@ -150,7 +151,6 @@ pub fn transaction(
     observe(&tree.root()?);
     let before = Installation::compile(&tree)?;
     if matches!(cmd, Command::Get {}) {
-        prepare(&tree, &before)?;
         return Ok(before);
     }
     ensure!(!before.root.server.read_only, "read-only configuration");

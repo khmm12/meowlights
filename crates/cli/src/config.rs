@@ -47,7 +47,7 @@ fn finite_feather(value: &str) -> Result<f64> {
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Validate the local YAML configuration and its references without contacting a server
+    /// Validate local YAML and render every playlist offline
     Check {
         #[command(flatten)]
         local: Local,
@@ -65,7 +65,7 @@ pub enum Action {
         #[command(flatten)]
         output: show::Output,
     },
-    /// Read the configuration and its revision
+    /// Read the configuration and its revision without rendering playlists
     Get {
         #[command(flatten)]
         destination: Destination,
@@ -109,7 +109,7 @@ pub enum Action {
 impl Action {
     pub fn run(self) -> Result<Value> {
         match self {
-            Self::Check { local } => config::local(&local.path()?, Command::Get {}),
+            Self::Check { local } => config::check(&local.path()?),
             Self::Render {
                 local,
                 playlist,

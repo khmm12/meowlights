@@ -13,6 +13,8 @@ Run in the unpacked kit. FFmpeg is only needed for video. Use `--map FILE` for s
 
 Both commands render whole loops offline and keep the 64 MiB per-cycle limit. A longer playlist may stream on the server even when it cannot be rendered offline in one pass; review it in shorter sections.
 
+Use `config get --config meowlights.yaml` to read the revision even for long playlists. Like remote `get`, it checks structure and references without rendering frames. Run `config check` to validate execution and recorded frame data. Local edits still require a full rehearsal before saving.
+
 Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the bind address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
 
 ## Use a recorded clip

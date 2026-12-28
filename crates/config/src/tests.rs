@@ -83,7 +83,11 @@ fn server_validation_can_prepare_long_tracks_without_relaxing_offline_limits() -
     assert!(prepared.bytes() < 1 << 20);
     config.smoke_test_unassigned(&BTreeSet::new())?;
     assert!(render(&path, "show", &target).is_err());
-    assert!(local(&path, Command::Get {}).is_err());
+    assert_eq!(local(&path, Command::Get {})?["revision"], config.revision);
+    assert!(check(&path).is_err());
+    let original = fs::read(&path)?;
+    assert!(local(&path, assign(config.revision)).is_err());
+    assert_eq!(fs::read(&path)?, original);
     Ok(())
 }
 
@@ -195,7 +199,9 @@ fn recorded_playlist_checks_original_map_and_tracks_clip_bytes() -> Result<()> {
     );
     assert!(local(&path, assign(state["revision"].as_str().unwrap().into())).is_err());
     fs::write(&clip, [50; 7])?;
-    assert!(local(&path, Command::Get {}).is_err());
+    // The recording exists, but its frame data fails full validation.
+    local(&path, Command::Get {})?;
+    assert!(check(&path).is_err());
     let malformed = Installation::compile(&Tree::read(&path)?)?;
     assert!(malformed.smoke_test_unassigned(&BTreeSet::new()).is_err());
     fs::write(&clip, [50; 8])?;

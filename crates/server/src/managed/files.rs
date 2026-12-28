@@ -293,8 +293,7 @@ impl Managed {
     ) -> Result<Value, ConfigError> {
         let files = self.files.as_ref().ok_or(ConfigError::Forbidden)?;
         let mut desired = self.desired.try_lock().map_err(|_| ConfigError::Conflict)?;
-        let write = !matches!(cmd, Command::Get {});
-        if write && files.locked.load(Ordering::Acquire) {
+        if !matches!(cmd, Command::Get {}) && files.locked.load(Ordering::Acquire) {
             return Err(ConfigError::Forbidden);
         }
         let conflict = |_| ConfigError::Conflict;
@@ -305,17 +304,15 @@ impl Managed {
             cmd,
             |root| files.observe(root),
             |tree, config| {
-                if write {
-                    files.policy(tree)?;
-                    entries = Some((
-                        self.build_files(svc, config, &registry)?,
-                        files
-                            .listeners
-                            .lock()
-                            .unwrap()
-                            .prepare(&config.root, &files.restart)?,
-                    ));
-                }
+                files.policy(tree)?;
+                entries = Some((
+                    self.build_files(svc, config, &registry)?,
+                    files
+                        .listeners
+                        .lock()
+                        .unwrap()
+                        .prepare(&config.root, &files.restart)?,
+                ));
                 Ok(())
             },
             || {
