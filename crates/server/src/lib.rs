@@ -11,6 +11,7 @@ mod sessions;
 mod startup;
 #[cfg(test)]
 mod tests;
+mod xled;
 
 use anyhow::{Context, Result};
 pub use auth::{endpoint, init, invite, revoke};

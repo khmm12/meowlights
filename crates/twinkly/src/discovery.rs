@@ -171,8 +171,9 @@ pub fn capture(candidate: &Candidate, options: &Options) -> Result<(Vec<u8>, Vec
         udp_port: options.fixture.map(|(_, _, stream)| stream),
     };
     let token = AtomicU64::new(0);
+    let mut auth = Default::default();
     let (fw, fallback, geometry) = {
-        let mut control = Control::new(&pin, &token);
+        let mut control = Control::new(&pin, &token, &mut auth);
         control.identity()?;
         // Unlike playback or uploads, this doesn't clear a pending plan.
         let _lease = Lease::acquire(&pin)?;

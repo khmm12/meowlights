@@ -1,4 +1,5 @@
 //! Opt-in Twinkly Gen II RGBW streaming and append-only storage.
+pub mod bridge;
 mod control;
 pub mod discovery;
 mod lease;
@@ -17,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Target {
     ip: Ipv4Addr,
@@ -79,6 +80,7 @@ pub struct Controller {
     _lease: lease::Lease,
     pin: Target,
     token: AtomicU64,
+    session: control::Session,
 }
 impl Controller {
     pub fn acquire(config: &[u8], map: &Layout) -> Result<Self> {
@@ -89,6 +91,7 @@ impl Controller {
             _lease: lease,
             pin,
             token: AtomicU64::new(0),
+            session: Default::default(),
         })
     }
     /// Count verified replacement logins, never the first login on a connection.
@@ -104,12 +107,15 @@ impl Controller {
             pin.uid == self.pin.uid,
             "cannot transfer ownership to another controller"
         );
-        self.pin = pin;
-        self.token = AtomicU64::new(0);
+        if self.pin != pin {
+            self.pin = pin;
+            self.token = AtomicU64::new(0);
+            self.session = Default::default();
+        }
         Ok(self)
     }
     pub fn connect(&mut self) -> Connection<'_> {
-        Connection(Control::new(&self.pin, &self.token))
+        Connection(Control::new(&self.pin, &self.token, &mut self.session))
     }
 }
 
@@ -168,6 +174,10 @@ pub fn stream<T>(
 }
 
 impl Connection<'_> {
+    pub fn attach(&mut self, bridge: std::sync::Arc<bridge::Bridge>) {
+        self.0.bridge = Some(bridge);
+    }
+
     pub fn mode(&mut self) -> Result<String> {
         self.0.poll_mode()
     }
@@ -291,8 +301,15 @@ impl Connection<'_> {
                 let watcher = thread::Builder::new()
                     .name("meowlights-monitor".into())
                     .spawn_scoped(inner, || -> Result<()> {
+                        let commands = control.bridge.clone();
+                        let _serving = commands.as_ref().map(|b| b.serving());
                         while !done.load(Ordering::Acquire) {
-                            thread::park_timeout(Duration::from_millis(150));
+                            let interval = Duration::from_millis(150);
+                            if let Some(bridge) = &commands {
+                                bridge.wait(control, interval);
+                            } else {
+                                thread::park_timeout(interval);
+                            }
                             if done.load(Ordering::Acquire) {
                                 break;
                             }

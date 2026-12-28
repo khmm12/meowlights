@@ -110,6 +110,8 @@ Leaving `rt` (including switching to `off`) ends the stream. MeowLights does not
 
 Status shows `following: true` and `follow_rt: true` even while idle. Stopping the exact session does not disable following: MeowLights waits until it sees a non-`rt` mode and then `rt` again. The `follow_playlist` policy still waits for its own `off` → stable `playlist` edge.
 
+To keep Home Assistant polling from invalidating the playback token, connect the built-in Twinkly integration through the [XLED Bridge](xled-bridge.md). Use one HTTP port per device on a trusted network.
+
 Example Home Assistant action to select `rt` (replace the example entity with your controller's mode selector):
 
 ```yaml

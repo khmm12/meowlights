@@ -69,9 +69,7 @@ impl Managed {
                 return;
             }
             if e.output.deck.follow.is_some()
-                && !current.get(id).is_some_and(|old| {
-                    old.output.deck.follow.is_some() && old.config.same_controller(&e.config)
-                })
+                && !current.get(id).is_some_and(|old| old.can_transfer(e))
             {
                 let deck = &e.output.deck;
                 let Ok(owner) = Controller::acquire(
@@ -102,7 +100,9 @@ impl Managed {
             if !matches!(p.retire_if_idle(&mut held), Ok(true)) {
                 return;
             }
-            if let Some(held) = held {
+            if let Some(held) = held
+                && current[*id].config.same_controller(&next[*id].config)
+            {
                 leases.entry(*id).or_insert(held);
             }
         }
@@ -114,9 +114,7 @@ impl Managed {
             running.remove(id);
         }
         for &(id, e) in &members {
-            if e.output.deck.follow.is_some()
-                && let Err(error) = e.start_follower(None, leases.remove(id))
-            {
+            if let Err(error) = e.activate(None, leases.remove(id)) {
                 eprintln!("could not start sync group {group}: {error:#}");
                 for &(_, peer) in &members {
                     let mut player = peer.output.player.lock().unwrap();

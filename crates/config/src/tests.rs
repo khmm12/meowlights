@@ -210,3 +210,31 @@ fn recorded_playlist_checks_original_map_and_tracks_clip_bytes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn xled_listeners_are_explicit_and_disjoint() {
+    let parse = |addr: &str| {
+        Root::parse(
+            format!(
+                r#"version: 1
+devices:
+  a: {{uid: one, xled: {{listen: "127.0.0.1:7501"}}}}
+  b: {{uid: two, xled: {{listen: "{addr}"}}}}
+"#
+            )
+            .as_bytes(),
+        )
+    };
+    for bad in [
+        "127.0.0.1:7491",
+        "0.0.0.0:7491",
+        "127.0.0.1:7501",
+        "0.0.0.0:7501",
+        "127.0.0.1:0",
+        "[::1]:7501",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse("127.0.0.2:7501").is_ok());
+    assert!(parse("0.0.0.0:7502").is_ok());
+}

@@ -95,6 +95,7 @@ pub fn run_with_options(
         if options.manage_devices {
             crate::devices::configure_fps(&service.state, service.fps)?;
         }
+        let _entered = runtime.enter();
         manager.reload(&service)?;
     }
     let app = http::router(service.clone(), metrics).into_make_service();

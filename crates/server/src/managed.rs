@@ -179,11 +179,16 @@ impl Managed {
                 self.apply_group(svc, group, &current, next);
             }
         }
+        let mut retired = BTreeMap::new();
         for (id, old) in &current {
             if old.output.sync.is_none() && !next.contains_key(id) {
                 let mut player = old.output.player.lock().unwrap();
                 player.drain(true);
-                if matches!(player.retire_if_idle(&mut None), Ok(true)) {
+                let mut held = None;
+                if matches!(player.retire_if_idle(&mut held), Ok(true)) {
+                    if let (Some(uid), Some(lease)) = (old.config.uid(), held) {
+                        retired.insert(uid, lease);
+                    }
                     self.running.write().unwrap().remove(id);
                 }
             }
@@ -215,12 +220,11 @@ impl Managed {
             }
             // Reserve a new lease before retiring a working output. For the
             // same UID the old follower hands its lease directly to the new one.
-            let transfer = old.is_some_and(|o| {
-                o.output.deck.follow.is_some() && o.config.same_controller(&entry.config)
-            });
+            let renamed = entry.config.uid().and_then(|uid| retired.remove(uid));
+            let transfer = old.is_some_and(|o| o.can_transfer(entry));
             let deck = &entry.output.deck;
             let mut owner = None;
-            if entry.output.deck.follow.is_some() && !transfer {
+            if entry.output.deck.follow.is_some() && !transfer && renamed.is_none() {
                 let Ok(held) = Controller::acquire(
                     deck.device.as_deref().expect("managed pin"),
                     &deck.library.target.map,
@@ -242,10 +246,9 @@ impl Managed {
             if svc.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            if entry.output.deck.follow.is_some()
-                && let Err(e) = entry.start_follower(owner, previous)
-            {
-                eprintln!("could not start follower for {id}: {e:#}");
+            let previous = renamed.or(previous.filter(|_| transfer));
+            if let Err(e) = entry.activate(owner, previous) {
+                eprintln!("could not activate controller for {id}: {e:#}");
                 running.remove(id);
                 continue;
             }
@@ -263,12 +266,24 @@ impl Entry {
             .sum()
     }
 
-    fn start_follower(
+    fn can_transfer(&self, next: &Self) -> bool {
+        self.config.same_controller(&next.config)
+            && self
+                .output
+                .player
+                .try_lock()
+                .is_ok_and(|player| player.holds_controller())
+    }
+
+    fn activate(
         &self,
         owner: Option<Controller>,
         previous: Option<crate::sessions::FollowLease>,
     ) -> Result<()> {
         let deck = &self.output.deck;
+        if deck.follow.is_none() && previous.is_none() {
+            return Ok(());
+        }
         let owner = match owner {
             Some(owner) => owner.into(),
             None => {
@@ -280,6 +295,10 @@ impl Entry {
                 lease
             }
         };
+        if deck.follow.is_none() {
+            self.output.player.lock().unwrap().adopt(owner.controller);
+            return Ok(());
+        }
         let revision = deck.approved.keys().next().context("missing show")?;
         self.output
             .player

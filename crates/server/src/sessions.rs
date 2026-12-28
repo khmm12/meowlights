@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use follow::FollowLease;
 use meowlights_player::{play_clock, slot_at};
 use meowlights_studio::{Prepared, Workspace};
-use meowlights_twinkly::{Connection, Controller, RtOwnership, Sender};
+use meowlights_twinkly::{Connection, Controller, RtOwnership, Sender, bridge::Bridge};
 use serde_json::{Value, json};
 use std::{
     cell::{OnceCell, RefCell},
@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use timeline::Timeline;
+use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct Counters {
@@ -73,6 +74,7 @@ impl Playback {
         deck: &Deck,
         totals: &Counters,
         controller: Option<&mut Connection<'_>>,
+        bridge: &Arc<Bridge>,
     ) -> Result<()> {
         let program = &deck.approved[&self.revision];
         let map = &deck.library.target.map;
@@ -120,6 +122,7 @@ impl Playback {
                 })
             };
             let stream = |controller: &mut Connection<'_>| {
+                controller.attach(bridge.clone());
                 let ownership = if deck.follow == Some(meowlights_config::Follow::Rt) {
                     RtOwnership::External
                 } else {
@@ -147,6 +150,8 @@ struct Session {
 }
 #[derive(Default)]
 pub(crate) struct Player {
+    pub bridge: Arc<Bridge>,
+    manual: Option<Arc<Mutex<Controller>>>,
     active: Option<Session>,
     following: Option<follow::Follower>,
     failed: bool,
@@ -156,6 +161,47 @@ pub(crate) struct Player {
     pub totals: Arc<Counters>,
 }
 impl Player {
+    pub fn holds_controller(&self) -> bool {
+        self.following.is_some() || self.manual.is_some()
+    }
+
+    pub fn adopt(&mut self, controller: Controller) {
+        self.manual = Some(Arc::new(Mutex::new(controller)));
+    }
+
+    // Only manual outputs need an idle controller separate from a follower.
+    pub fn enable_bridge(&mut self, deck: &Deck, enabled: bool) -> Result<()> {
+        if self.following.is_some() || self.closed {
+            return Ok(());
+        }
+        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
+            self.finish();
+        }
+        if self.active.is_none() {
+            if !enabled {
+                self.manual = None;
+            } else if self.manual.is_none() {
+                let owner = Controller::acquire(
+                    deck.device.as_deref().context("missing pin")?,
+                    &deck.library.target.map,
+                )?;
+                self.adopt(owner);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn idle_controller(&mut self) -> Option<Arc<Mutex<Controller>>> {
+        if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
+            self.finish();
+        }
+        if self.active.is_none() && !self.closed && !self.draining {
+            self.manual.clone()
+        } else {
+            None
+        }
+    }
+
     fn finish(&mut self) {
         if let Some(s) = self.active.take() {
             s.playback.stop.store(true, Relaxed);
@@ -211,7 +257,12 @@ impl Player {
             if p.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
                 p.finish();
             }
-            if p.active.is_some() || p.release_uncertain {
+            if p.active.is_some()
+                || p.release_uncertain
+                || p.manual
+                    .as_ref()
+                    .is_some_and(|owner| Arc::strong_count(owner) != 1)
+            {
                 return false;
             }
         }
@@ -224,11 +275,23 @@ impl Player {
         }
         if self.active.is_some()
             || self.release_uncertain
+            || self
+                .manual
+                .as_ref()
+                .is_some_and(|owner| Arc::strong_count(owner) != 1)
             || self.following.as_ref().is_some_and(|f| !f.retire_if_idle())
         {
             return Ok(false);
         }
         self.closed = true;
+        if let Some(manual) = self.manual.take() {
+            *owner = Some(
+                Arc::try_unwrap(manual)
+                    .map_err(|_| anyhow::anyhow!("controller busy"))?
+                    .into_inner()
+                    .into(),
+            );
+        }
         if let Some(follower) = self.following.take() {
             match follower.close() {
                 Ok(held) => *owner = held,
@@ -304,9 +367,19 @@ impl Player {
         let worker = {
             let playback = playback.clone();
             let totals = self.totals.clone();
+            let bridge = self.bridge.clone();
+            let manual = self.manual.clone();
             thread::Builder::new()
                 .name("meowlights-playback".into())
-                .spawn(move || playback.play(&deck, &totals, None))
+                .spawn(move || {
+                    if let Some(owner) = manual {
+                        let mut owner = owner.blocking_lock();
+                        let mut connection = owner.connect_counted(&totals.reauthentications);
+                        playback.play(&deck, &totals, Some(&mut connection), &bridge)
+                    } else {
+                        playback.play(&deck, &totals, None, &bridge)
+                    }
+                })
                 .context("start worker")?
         };
         self.totals.sessions.fetch_add(1, Relaxed);
@@ -339,6 +412,8 @@ mod tests {
             }),
             following: None,
             totals: Arc::default(),
+            bridge: Arc::default(),
+            manual: None,
             ..Default::default()
         };
         player.finish();
@@ -364,6 +439,8 @@ mod tests {
                 }),
                 following: None,
                 totals: Arc::default(),
+                bridge: Arc::default(),
+                manual: None,
                 ..Default::default()
             };
             player.finish();
@@ -381,6 +458,8 @@ mod tests {
             }),
             following: None,
             totals: Arc::default(),
+            bridge: Arc::default(),
+            manual: None,
             ..Default::default()
         };
         assert!(player.close().is_err());

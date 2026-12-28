@@ -351,6 +351,8 @@ impl Drop for Fixture {
 }
 
 fn respond(mut socket: TcpStream, case: Case, requests: &Mutex<Vec<String>>, maps: &mut usize) {
+    // macOS can inherit nonblocking mode from the fixture listener.
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

@@ -20,6 +20,8 @@ cargo build --release --locked
 - `config` читает, проверяет и правит YAML без сети, превращает плейлисты в переносимые проекты `studio`. В `studio` также живут общий для CLI и MCP рендер и превью.
 - `player` рассчитывает время и смешивает сцены без доступа к устройствам. `core` отвечает за геометрию и исполнение Lua/WASM, `sdk` — за интерфейс для авторов модулей на Rust.
 
+[XLED Bridge для штатной интеграции Twinkly](xled-bridge.ru.md).
+
 ## Разработка и ограничения
 
 [CI](../.github/workflows/ci.yml) запускает тесты на Linux, включая создание MP4. Сначала собери примеры эффектов и переходов [по инструкции](playback.ru.md). Далее понадобятся Python 3.10+ и FFmpeg:
@@ -34,6 +36,7 @@ python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/follow.py target/release/meowlights
+uv run --no-project --python 3.13 --with ttls==1.11.1 python tests/xled.py target/release/meowlights
 unshare -Urn sh -ec 'ip link set lo up; python3 tests/transport.py target/release/meowlights'
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights

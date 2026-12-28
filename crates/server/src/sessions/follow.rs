@@ -147,10 +147,11 @@ impl Player {
         let worker = {
             let state = state.clone();
             let totals = self.totals.clone();
+            let bridge = self.bridge.clone();
             thread::Builder::new()
                 .name("meowlights-follow".into())
                 .spawn(move || {
-                    watch(&mut lease, &deck, &revision, &totals, &state)?;
+                    watch(&mut lease, &deck, &revision, &totals, &state, &bridge)?;
                     Ok(Some(lease))
                 })
                 .context("start controller follower")?
@@ -220,8 +221,10 @@ fn watch(
     revision: &str,
     totals: &Counters,
     state: &Mutex<State>,
+    bridge: &Arc<super::Bridge>,
 ) -> Result<()> {
     let mut connection = lease.controller.connect_counted(&totals.reauthentications);
+    connection.attach(bridge.clone());
     let mut observed = false;
     let mut gate = match deck.follow.context("missing follow policy")? {
         Follow::Playlist => Gate::Idle,
@@ -229,6 +232,7 @@ fn watch(
             latched: lease.rt_latched,
         },
     };
+    let mut serving = Some(bridge.serving());
     let mut offline = false;
     while !state.lock().unwrap().closed {
         if state.lock().unwrap().draining {
@@ -271,7 +275,7 @@ fn watch(
                 observed = true;
                 s.mode = Some(mode);
                 drop(s);
-                thread::park_timeout(Duration::from_millis(500));
+                connection.wait(Duration::from_millis(500));
                 continue;
             }
             // Preflight can invalidate the session before the next idle poll.
@@ -281,8 +285,10 @@ fn watch(
             s.active = Some(playback.clone());
             playback
         };
+        drop(serving.take());
         totals.sessions.fetch_add(1, Relaxed);
-        let result = playback.play(deck, totals, Some(&mut connection));
+        let result = playback.play(deck, totals, Some(&mut connection), bridge);
+        serving = Some(bridge.serving());
         if let Err(e) = &result
             && !e.is::<Yield>()
         {
@@ -375,6 +381,8 @@ mod tests {
             }),
             active: None,
             totals: Arc::default(),
+            bridge: Arc::default(),
+            manual: None,
             ..Default::default()
         };
         player.monitor(std::path::Path::new(""), true);

@@ -20,6 +20,8 @@ In the binary kit, use `./meowlights` instead of `./target/release/meowlights` a
 - `config` reads, validates and edits YAML offline. It compiles playlists into portable `studio` projects. `studio` also provides rendering and previews for CLI and MCP.
 - `player` computes the timeline and blends scenes without controlling hardware. `core` handles geometry and the Lua/WASM runtimes. `sdk` is the Rust interface for guest modules.
 
+[XLED Bridge for the built-in Twinkly integration](xled-bridge.md).
+
 ## Development and limits
 
 The [CI workflow](../.github/workflows/ci.yml) runs on Linux, including the MP4 smoke test. Build [the sample modules and transitions](playback.md) first. Then run with Python 3.10+ and FFmpeg:
@@ -34,6 +36,7 @@ python3 tests/smoke.py target/release/meowlights
 python3 tests/show.py target/release/meowlights
 python3 tests/player.py target/release/meowlights
 python3 tests/follow.py target/release/meowlights
+uv run --no-project --python 3.13 --with ttls==1.11.1 python tests/xled.py target/release/meowlights
 unshare -Urn sh -ec 'ip link set lo up; python3 tests/transport.py target/release/meowlights'
 python3 tests/library.py target/release/meowlights
 uv run --no-project --with mcp==2.0.0 python tests/agent.py target/release/meowlights

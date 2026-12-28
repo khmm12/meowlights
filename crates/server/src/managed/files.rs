@@ -1,7 +1,7 @@
 //! Adapter for a YAML installation. Only saved enrollment records come from
 //! devices.json. No generated score or assignment is persisted to server state.
 use super::{Deck, Desired, Entries, Entry, Managed, Service, Workspace, auth, devices};
-use crate::sessions::Timeline;
+use crate::{sessions::Timeline, xled};
 use anyhow::{Context, Result, ensure};
 use meowlights_config::{self as config, Installation, Tree};
 use meowlights_protocol::ConfigCommand as Command;
@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -32,6 +32,7 @@ pub(crate) struct Files {
     restart: AtomicBool,
     pub(super) failed: AtomicBool,
     report: RwLock<Value>,
+    listeners: Mutex<xled::Listeners>,
 }
 impl Files {
     pub(crate) fn open(path: PathBuf, forced: bool) -> Result<Self> {
@@ -46,6 +47,7 @@ impl Files {
             restart: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             report: RwLock::new(Value::Null),
+            listeners: Mutex::default(),
         })
     }
     pub(crate) fn status(&self) -> Value {
@@ -204,6 +206,24 @@ impl Managed {
     fn report_files(&self, files: &Files, desired: &Desired) {
         let running = self.running.read().unwrap();
         let mut pending = BTreeSet::new();
+        let listeners = files.listeners.lock().unwrap();
+        let mut ready = BTreeMap::new();
+        for (id, entry) in running.iter() {
+            let Some(uid) = entry.config.uid() else {
+                continue;
+            };
+            let enabled = listeners.enabled(uid);
+            if let Ok(mut player) = entry.output.player.try_lock()
+                && player.enable_bridge(&entry.output.deck, enabled).is_err()
+            {
+                pending.insert(id);
+                continue;
+            }
+            if enabled {
+                ready.insert(uid, &entry.output);
+            }
+        }
+        listeners.attach(&ready);
         for (id, e) in &desired.entries {
             if running
                 .get(id)
@@ -227,7 +247,7 @@ impl Managed {
         desired: &mut Desired,
         config: &Installation,
         registry: &devices::Registry,
-        plan: Desired,
+        (plan, listeners): (Desired, xled::Plan),
     ) {
         let missing: Vec<_> = config
             .root
@@ -241,6 +261,7 @@ impl Managed {
             })
             .map(|(id, _)| id)
             .collect();
+        files.listeners.lock().unwrap().install(listeners);
         *desired = plan;
         *files.report.write().unwrap() =
             json!({"revision":config.revision,"needs_enrollment":missing,"pending":[]});
@@ -265,6 +286,11 @@ impl Managed {
         files.policy(&tree)?;
         let config = Installation::compile(&tree)?;
         let entries = self.build_files(svc, &config, &registry)?;
+        let listeners = files
+            .listeners
+            .lock()
+            .unwrap()
+            .prepare(&config.root, &files.restart)?;
         ensure!(
             Tree::read(&files.path)?.revision() == config.revision && enrollment(svc)?.0 == pins,
             "configuration changed during preparation"
@@ -275,7 +301,7 @@ impl Managed {
             desired,
             &config,
             &registry,
-            Desired { hash, entries },
+            (Desired { hash, entries }, listeners),
         );
         Ok(())
     }
@@ -301,7 +327,14 @@ impl Managed {
             |tree, config| {
                 if write {
                     files.policy(tree)?;
-                    entries = Some(self.build_files(svc, config, &registry)?);
+                    entries = Some((
+                        self.build_files(svc, config, &registry)?,
+                        files
+                            .listeners
+                            .lock()
+                            .unwrap()
+                            .prepare(&config.root, &files.restart)?,
+                    ));
                 }
                 Ok(())
             },
@@ -317,7 +350,7 @@ impl Managed {
             },
         )
         .map_err(conflict)?;
-        if let Some(entries) = entries {
+        if let Some((entries, listeners)) = entries {
             let hash = result.revision.clone() + &pins;
             self.install(
                 svc,
@@ -325,7 +358,7 @@ impl Managed {
                 &mut desired,
                 &result,
                 &registry,
-                Desired { hash, entries },
+                (Desired { hash, entries }, listeners),
             );
             files.failed.store(false, Ordering::Release);
         }

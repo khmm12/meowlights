@@ -10,12 +10,19 @@ use std::{
     time::Duration,
 };
 
+/// Authentication belongs to the lease, including between playback workers.
+#[derive(Default)]
+pub(super) struct Session {
+    header: String,
+    authenticated_once: bool,
+}
+
 pub(crate) struct Control<'a> {
     pub(super) target: &'a Target,
     http: Http,
-    header: String,
+    session: &'a mut Session,
+    pub(super) bridge: Option<std::sync::Arc<crate::bridge::Bridge>>,
     refresh_on_expiry: bool,
-    authenticated_once: bool,
     pub(super) reauthentications: Option<&'a AtomicU64>,
     pub(super) token: &'a AtomicU64,
 }
@@ -129,7 +136,7 @@ impl Http {
     }
 }
 impl<'a> Control<'a> {
-    pub fn new(target: &'a Target, token: &'a AtomicU64) -> Self {
+    pub fn new(target: &'a Target, token: &'a AtomicU64, session: &'a mut Session) -> Self {
         Self {
             http: Http::new(
                 target.ip,
@@ -137,9 +144,9 @@ impl<'a> Control<'a> {
                 Duration::from_millis(1800),
             ),
             target,
-            header: String::new(),
+            session,
+            bridge: None,
             refresh_on_expiry: true,
-            authenticated_once: false,
             reauthentications: None,
             token,
         }
@@ -166,23 +173,30 @@ impl<'a> Control<'a> {
         let confirm = json!({"challenge-response":reply});
         self.http
             .request("verify", Some(confirm.to_string().as_bytes()), header)?;
-        if self.authenticated_once
+        if self.session.authenticated_once
             && let Some(counter) = self.reauthentications
         {
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        self.authenticated_once = true;
-        self.header = header.to_owned();
+        self.session.authenticated_once = true;
+        self.session.header = header.to_owned();
         self.token
             .store(u64::from_ne_bytes(token), Ordering::Release);
         Ok(())
     }
+    pub(super) fn bridge_write(&mut self, path: &str, body: &Value) -> Result<Value> {
+        let result = self.write(path, &serde_json::to_vec(body)?);
+        if result.as_ref().is_err_and(|e| e.is::<Expired>()) {
+            self.session.header.clear();
+        }
+        result
+    }
     pub fn write(&self, path: &str, data: &[u8]) -> Result<Value> {
-        self.http.request(path, Some(data), &self.header)
+        self.http.request(path, Some(data), &self.session.header)
     }
     /// Enrollment reads use the current session only: expiry never triggers a login.
     pub(super) fn get_once(&self, path: &str) -> Result<Value> {
-        self.http.request(path, None, &self.header)
+        self.http.request(path, None, &self.session.header)
     }
     pub fn get(&mut self, path: &str) -> Result<Value> {
         self.read_with_refresh(|c| c.get_once(path))
@@ -190,7 +204,7 @@ impl<'a> Control<'a> {
     fn read_with_refresh<T>(&mut self, mut read: impl FnMut(&Self) -> Result<T>) -> Result<T> {
         match read(self) {
             Err(e) if e.is::<Expired>() => {
-                self.header.clear();
+                self.session.header.clear();
                 if !self.refresh_on_expiry {
                     return Err(e);
                 }
@@ -210,7 +224,7 @@ impl<'a> Control<'a> {
                 c.http.exchange(
                     "led/mode",
                     None,
-                    &c.header,
+                    &c.session.header,
                     Some(Duration::from_millis(1100)),
                 )
             };
@@ -249,11 +263,15 @@ impl<'a> Control<'a> {
     // One-shot streams and library operations don't poll and may refresh.
     pub fn poll_mode(&mut self) -> Result<String> {
         self.refresh_on_expiry = false;
-        if self.header.is_empty() {
+        self.ensure_login()?;
+        self.mode()
+    }
+    pub(super) fn ensure_login(&mut self) -> Result<()> {
+        if self.session.header.is_empty() {
             self.identity()?;
             self.login()?;
         }
-        self.mode()
+        Ok(())
     }
     pub fn mode(&mut self) -> Result<String> {
         parse_mode(&self.get("led/mode")?)
@@ -320,7 +338,7 @@ impl<'a> Control<'a> {
         check_cancelled(stop)?;
         self.identity()?;
         check_cancelled(stop)?;
-        if self.header.is_empty() {
+        if self.session.header.is_empty() {
             self.login()?;
         }
         if map_stop.is_some() {

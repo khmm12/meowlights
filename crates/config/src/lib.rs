@@ -54,7 +54,14 @@ impl Default for Server {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Xled {
+    pub listen: SocketAddrV4,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xled: Option<Xled>,
     pub uid: String,
     pub playlist: Option<String>,
     #[serde(default)]
@@ -86,6 +93,10 @@ pub struct Root {
     pub server: Server,
     pub devices: BTreeMap<String, Binding>,
 }
+pub fn overlaps(a: SocketAddrV4, b: SocketAddrV4) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 impl Root {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let root: Self = document::parse(bytes).context("invalid installation YAML")?;
@@ -99,7 +110,17 @@ impl Root {
             "server.fps must be 1..60"
         );
         let mut pins = BTreeSet::new();
+        let mut listeners = vec![root.server.listen];
         for (id, b) in &root.devices {
+            if let Some(xled) = &b.xled {
+                let addr = xled.listen;
+                check_bind(addr).with_context(|| format!("devices.{id}.xled.listen"))?;
+                ensure!(
+                    !listeners.iter().any(|other| overlaps(*other, addr)),
+                    "devices.{id}.xled.listen conflicts with another listener"
+                );
+                listeners.push(addr);
+            }
             ensure!(valid_target(id), "invalid device ID {id}");
             ensure!(
                 !b.uid.is_empty()

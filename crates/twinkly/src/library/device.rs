@@ -173,8 +173,9 @@ pub fn online(bundle: &Bundle, config: &[u8], approval: Option<Approval<'_>>) ->
         lease.clear()?;
     }
     let token = AtomicU64::new(0);
+    let mut auth = Default::default();
     let mut session = Session {
-        api: Control::new(&pin, &token),
+        api: Control::new(&pin, &token, &mut auth),
         pin: &pin,
         bundle,
     };
