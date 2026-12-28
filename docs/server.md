@@ -31,6 +31,8 @@ Keep MCP on the **tool runner**, not on the public internet. The same stdio proc
 
 The revision library is available before the first device is registered. You can pull and read projects, and publish with write access. Reconnect MCP after registration to preview against the new map.
 
+The top-level `status` field `management` distinguishes `static` (including rigs), `devices` and `config`. MCP uses this mode and the paired role to select tools. For older servers with named outputs and no YAML status, an operator session checks the saved device list without network discovery.
+
 - `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
 - `operator` also gets `play_project` and `stop_player`. In static mode the server approves trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup; both flags are repeatable, up to 32 approvals total. Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.

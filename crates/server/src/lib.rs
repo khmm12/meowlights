@@ -15,7 +15,7 @@ mod xled;
 
 use anyhow::{Context, Result};
 pub use auth::{endpoint, init, invite, revoke};
-use meowlights_protocol::Role;
+use meowlights_protocol::{Management, Role};
 use meowlights_studio::Workspace;
 use meowlights_twinkly::Controller;
 use serde_json::{Value, json};
@@ -123,15 +123,24 @@ impl Service {
     fn output(&self, id: Option<&str>) -> Option<Arc<Output>> {
         self.snapshot().into_iter().find(|o| o.id.as_deref() == id)
     }
+    fn management(&self) -> Management {
+        match &self.managed {
+            None => Management::Static,
+            Some(manager) if manager.files.is_some() => Management::Config,
+            Some(_) => Management::Devices,
+        }
+    }
+
     fn status(&self, role: Role) -> Value {
         let outputs = self.snapshot();
-        if let [only] = outputs.as_slice()
-            && only.id.is_none()
-        {
-            return only.status(role);
-        }
-        let targets: Vec<_> = outputs.iter().map(|o| o.status(role)).collect();
-        let mut status = json!({"ok":true,"role":role,"targets":targets});
+        let mut status = match outputs.as_slice() {
+            [only] if only.id.is_none() => only.status(role),
+            _ => {
+                let targets: Vec<_> = outputs.iter().map(|o| o.status(role)).collect();
+                json!({"ok":true,"role":role,"targets":targets})
+            }
+        };
+        status["management"] = json!(self.management());
         if let Some(files) = self.managed.as_ref().and_then(|m| m.files.as_ref()) {
             status["config"] = files.status();
         }

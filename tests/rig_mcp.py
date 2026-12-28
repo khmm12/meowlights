@@ -28,6 +28,13 @@ async def exercise(cli):
         await client.initialize()
         tools = {t.name: t for t in (await client.list_tools()).tools}
 
+        assert {
+            "list_devices",
+            "discover_devices",
+            "assign_playlist",
+            "get_config",
+        }.isdisjoint(tools)
+
         async def call(tool, bad=False, **args):
             result = await client.call_tool(tool, args)
             text = result.content[0].text

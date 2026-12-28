@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use meowlights_protocol::{Play, Pull, Role, Stop};
+use meowlights_protocol::{Management, Play, Pull, Role, Stop};
 use meowlights_studio::Project;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,20 +34,10 @@ impl Service {
     fn authorize(&self, action: &str, auth: &str) -> Result<(String, Role), Code> {
         let (id, role) = auth::authorize(&self.state, auth).map_err(|_| Code::UNAUTHORIZED)?;
         match action {
-            "devices"
-                if !role.controls()
-                    || !self.managed.as_ref().is_some_and(|m| m.files.is_none()) =>
-            {
+            "devices" if !role.controls() || self.management() != Management::Devices => {
                 Err(Code::FORBIDDEN)
             }
-            "config"
-                if !role.controls()
-                    || self
-                        .managed
-                        .as_ref()
-                        .and_then(|m| m.files.as_ref())
-                        .is_none() =>
-            {
+            "config" if !role.controls() || self.management() != Management::Config => {
                 Err(Code::FORBIDDEN)
             }
             "push" if !role.writes() => Err(Code::FORBIDDEN),

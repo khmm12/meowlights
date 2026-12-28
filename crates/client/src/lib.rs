@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_protocol::{
-    ConfigCommand, Credential, DeviceCommand, Endpoint, Play, Pull, Role, Stop, valid_digest,
-    valid_target,
+    ConfigCommand, Credential, DeviceCommand, Endpoint, Management, Play, Pull, Role, Stop,
+    valid_digest, valid_target,
 };
 use meowlights_studio::{Project, Target, bounded, digest, parent};
 use serde_json::{Value, json};
@@ -59,6 +59,30 @@ fn agent(endpoint: &Endpoint) -> Result<ureq::Agent> {
     Ok(agent)
 }
 
+fn management(
+    status: &Value,
+    role: Role,
+    probe: impl FnOnce() -> Result<u16>,
+) -> Result<Management> {
+    if let Some(mode) = status.get("management") {
+        return Ok(serde_json::from_value(mode.clone())?);
+    }
+    // Older servers only distinguish YAML. A named rig and a device registry
+    // both report targets. Only operators need to disambiguate them.
+    Ok(if status["config"].is_object() {
+        Management::Config
+    } else if role.controls() && status["targets"].is_array() {
+        match probe()? {
+            // A concurrent device change can reject List after authorization.
+            200 | 409 => Management::Devices,
+            403 | 404 => Management::Static,
+            code => anyhow::bail!("cannot determine server management mode (HTTP {code})"),
+        }
+    } else {
+        Management::Static
+    })
+}
+
 fn player_path(target: Option<&str>, action: &'static str) -> Result<Cow<'static, str>> {
     match target {
         None => Ok(Cow::Borrowed(action)),
@@ -70,16 +94,18 @@ fn player_path(target: Option<&str>, action: &'static str) -> Result<Cow<'static
 }
 
 impl Client {
-    fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
+    fn send(&self, action: &str, body: &[u8]) -> Result<ureq::http::Response<ureq::Body>> {
         let c = &self.credential;
         let url = format!("{}/v1/{action}", c.endpoint.url());
-        let mut reply = self
-            .agent
+        self.agent
             .post(url)
             .header("Authorization", format!("Bearer {}.{}", c.id, c.token))
             .header("Content-Type", "application/json")
             .send(body)
-            .context("private server request failed")?;
+            .context("private server request failed")
+    }
+    fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let mut reply = self.send(action, body)?;
         let status = reply.status();
         ensure!(
             status.is_success(),
@@ -132,18 +158,15 @@ impl Client {
     }
 
     /// Fetch all geometries for this session, without selecting a default rig output.
-    pub fn setup(&self) -> Result<(Role, Vec<Target>)> {
-        let (role, targets, _) = self.setup_with_config()?;
-        Ok((role, targets))
-    }
-
-    /// Also report whether the server uses declarative configuration instead of legacy assignments.
-    pub fn setup_with_config(&self) -> Result<(Role, Vec<Target>, bool)> {
+    pub fn setup(&self) -> Result<(Role, Vec<Target>, Management)> {
         let status = self.status(None)?;
-        let role = serde_json::from_value(status["role"].clone())?;
-        let config = status.get("config").is_some_and(Value::is_object);
+        let role: Role = serde_json::from_value(status["role"].clone())?;
+        let management = management(&status, role, || {
+            let body = serde_json::to_vec(&DeviceCommand::List {})?;
+            Ok(self.send("devices", &body)?.status().as_u16())
+        })?;
         let Some(items) = status.get("targets") else {
-            return Ok((role, vec![self.geometry(None, &status)?], config));
+            return Ok((role, vec![self.geometry(None, &status)?], management));
         };
         let items = items.as_array().context("invalid rig status")?;
         // A managed server may be waiting for its first registration. Don't
@@ -156,7 +179,7 @@ impl Client {
             ensure!(ids.insert(id), "duplicate target ID");
             targets.push(self.geometry(Some(id), item)?);
         }
-        Ok((role, targets, config))
+        Ok((role, targets, management))
     }
 
     fn geometry(&self, id: Option<&str>, status: &Value) -> Result<Target> {
@@ -276,6 +299,41 @@ pub fn pair(invite: &Path, profile: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ambiguous_legacy_operator_sessions_probe_the_registry() -> Result<()> {
+        let never = || panic!("unexpected registry request");
+        let named = json!({"targets":[{"id":"fir"}]});
+        assert_eq!(
+            management(&named, Role::Operator, || Ok(200))?,
+            Management::Devices
+        );
+        assert_eq!(
+            management(&named, Role::Operator, || Ok(403))?,
+            Management::Static
+        );
+        assert!(management(&named, Role::Operator, || Ok(503)).is_err());
+        for role in [Role::Reader, Role::Author] {
+            assert_eq!(management(&named, role, never)?, Management::Static);
+        }
+        assert_eq!(
+            management(&json!({}), Role::Operator, never)?,
+            Management::Static
+        );
+        assert_eq!(
+            management(&json!({"config":{},"targets":[]}), Role::Operator, never)?,
+            Management::Config
+        );
+        assert_eq!(
+            management(
+                &json!({"management":"static","targets":[]}),
+                Role::Operator,
+                never
+            )?,
+            Management::Static
+        );
+        Ok(())
+    }
 
     #[test]
     fn target_paths_use_exact_canonical_ids() {

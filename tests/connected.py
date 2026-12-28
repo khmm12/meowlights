@@ -39,6 +39,12 @@ async def tools(profile, workspace, role, offline):
     async with stdio_client(params) as (r, w), ClientSession(r, w) as c:
         await c.initialize()
         names = {t.name for t in (await c.list_tools()).tools}
+        assert {
+            "list_devices",
+            "discover_devices",
+            "assign_playlist",
+            "get_config",
+        }.isdisjoint(names)
         assert ("push_project" in names) == (role != "reader")
         assert ("play_project" in names) == (role == "operator")
         assert {"list_projects", "pull_project", "player_status"} <= names

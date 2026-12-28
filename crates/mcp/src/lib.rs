@@ -5,7 +5,7 @@ mod devices;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_client::Client;
-use meowlights_protocol::Role;
+use meowlights_protocol::{Management, Role};
 use meowlights_studio::{Project, Score, Target, Workspace};
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -365,19 +365,19 @@ impl ServerHandler for Studio {
     }
 }
 pub fn serve(workspace: Workspace, target: Target) -> Result<()> {
-    launch(workspace, vec![target], None, None, false)
+    launch(workspace, vec![target], None, None, Management::Static)
 }
 pub fn connected(path: &std::path::Path, c: Client) -> Result<()> {
-    let (role, targets, config) = c.setup_with_config()?;
+    let (role, targets, management) = c.setup()?;
     launch(
         Workspace::open(path)?,
         targets,
         Some(Arc::new(c)),
         Some(role),
-        config,
+        management,
     )
 }
-fn routes(role: Option<Role>, config: bool) -> ToolRouter<Studio> {
+fn routes(role: Option<Role>, management: Management) -> ToolRouter<Studio> {
     let mut tool_router = Studio::tool_router();
     if role.is_none() {
         for name in ["player_status", "list_projects", "pull_project"] {
@@ -389,11 +389,11 @@ fn routes(role: Option<Role>, config: bool) -> ToolRouter<Studio> {
     }
     if role.is_some_and(Role::controls) {
         // Both modes have assign_playlist, with different schemas and endpoints.
-        tool_router.merge(if config {
-            Studio::config_router()
-        } else {
-            Studio::device_router()
-        });
+        match management {
+            Management::Config => tool_router.merge(Studio::config_router()),
+            Management::Devices => tool_router.merge(Studio::device_router()),
+            Management::Static => {}
+        }
     } else {
         for name in ["play_project", "stop_player"] {
             tool_router.remove_route(name);
@@ -406,14 +406,14 @@ fn launch(
     targets: Vec<Target>,
     remote: Option<Arc<Client>>,
     role: Option<Role>,
-    config: bool,
+    management: Management,
 ) -> Result<()> {
     let studio = Studio {
         remote,
         workspace: Arc::new(workspace),
         targets: targets.into(),
         slot: Arc::new(Semaphore::new(1)),
-        tool_router: routes(role, config),
+        tool_router: routes(role, management),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -439,7 +439,7 @@ mod tests {
             workspace: Arc::new(Workspace::open(std::path::Path::new(".")).unwrap()),
             targets: Arc::new([]),
             slot: Arc::new(Semaphore::new(1)),
-            tool_router: routes(Some(Role::Operator), false),
+            tool_router: routes(Some(Role::Operator), Management::Devices),
         };
         assert_eq!(
             studio.list_targets().structured_content,
@@ -457,7 +457,7 @@ mod tests {
             Some(Role::Author),
             Some(Role::Operator),
         ] {
-            let router = routes(role, false);
+            let router = routes(role, Management::Devices);
             assert!(router.has_route("list_targets"));
             for name in [
                 "discover_devices",
@@ -485,7 +485,7 @@ mod tests {
             Some(Role::Author),
             Some(Role::Operator),
         ] {
-            let router = routes(role, true);
+            let router = routes(role, Management::Config);
             for name in ["get_config", "assign_playlist", "set_scene_transition"] {
                 assert_eq!(
                     router.has_route(name),
@@ -506,16 +506,19 @@ mod tests {
 
     #[test]
     fn assignment_schema_matches_server_mode() {
-        for (config, field, legacy) in [
-            (true, "playlist", "revision"),
-            (false, "revision", "playlist"),
+        for (management, field, legacy) in [
+            (Management::Config, "playlist", "revision"),
+            (Management::Devices, "revision", "playlist"),
         ] {
-            let router = routes(Some(Role::Operator), config);
+            let router = routes(Some(Role::Operator), management);
             let fields = router.get("assign_playlist").unwrap().input_schema["properties"]
                 .as_object()
                 .unwrap();
             assert!(fields.contains_key(field) && !fields.contains_key(legacy));
-            assert_eq!(fields.contains_key("if_revision"), config);
+            assert_eq!(
+                fields.contains_key("if_revision"),
+                management == Management::Config
+            );
         }
     }
 
