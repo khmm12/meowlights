@@ -1,4 +1,4 @@
-use super::{Route, Slot};
+use super::Slot;
 use axum::{
     Json,
     body::to_bytes,
@@ -11,10 +11,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tokio::{sync::oneshot, time::timeout};
+use tokio::time::timeout;
 
 const BUSY: Code = Code::SERVICE_UNAVAILABLE;
 const BAD: Code = Code::BAD_REQUEST;
@@ -190,7 +190,7 @@ pub(super) async fn request(State(slot): State<Slot>, req: Request) -> Result<Js
         return Ok(Json(local));
     }
     let command = operation(path, post, body)?;
-    let mut result = timeout(Duration::from_secs(7), dispatch(&route, command))
+    let mut result = timeout(Duration::from_secs(7), route.dispatch(command))
         .await
         .map_err(|_| Code::GATEWAY_TIMEOUT)??;
     if post {
@@ -221,59 +221,4 @@ pub(super) async fn request(State(slot): State<Slot>, req: Request) -> Result<Js
         .retain(|key, _| fields.contains(&key.as_str()));
     result["code"] = json!(1000);
     Ok(Json(result))
-}
-
-async fn dispatch(route: &Arc<Route>, mut command: Command) -> Result<Value, Code> {
-    let output = route.output.read().unwrap().upgrade().ok_or(BUSY)?;
-    // HA refreshes immediately after selecting RT. Allow reads to wait for
-    // preflight and first-frame acknowledgement, leaving 2 s for device I/O.
-    // Don't let a delayed write override a later user choice.
-    let deadline = Instant::now()
-        + match command {
-            Command::Read(_) => Duration::from_secs(5),
-            _ => Duration::from_millis(750),
-        };
-    loop {
-        if !route.current.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Err(BUSY);
-        }
-        let (tx, rx) = oneshot::channel();
-        let current = route.clone();
-        let unsubmitted = if let Ok(mut player) = output.player.try_lock() {
-            if let Some(owner) = player.idle_controller() {
-                if let Ok(mut controller) = owner.try_lock_owned() {
-                    let totals = player.totals.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if tx.is_closed() || !current.current.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let result = controller
-                            .connect_counted(&totals.reauthentications)
-                            .execute(command);
-                        drop(controller);
-                        let _ = tx.send(result);
-                    });
-                    None
-                } else {
-                    Some(command)
-                }
-            } else {
-                player.bridge.submit(
-                    command,
-                    tx,
-                    move |tx| !tx.is_closed() && current.current.load(Ordering::Acquire),
-                    |tx, result| {
-                        let _ = tx.send(result);
-                    },
-                )
-            }
-        } else {
-            Some(command)
-        };
-        let Some(pending) = unsubmitted else {
-            return rx.await.map_err(|_| BUSY)?.map_err(|_| Code::BAD_GATEWAY);
-        };
-        command = pending;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }

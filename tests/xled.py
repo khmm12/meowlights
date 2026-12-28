@@ -35,7 +35,10 @@ class Lamp(WatchController):
         path = self.path.removeprefix("/xled/v1/")
         if path == "led/rt/frame" and s.first is None:
             # A real RGBW controller can take over 750 ms to start RT.
-            time.sleep(1)
+            time.sleep(1.6)
+        if path == "led/color" and self.command == "GET":
+            s.read_started = True
+            time.sleep(1.1)
         if path == "gestalt":
             return self.reply(
                 uuid=s.uid,
@@ -53,6 +56,8 @@ class Lamp(WatchController):
             if self.command == "POST":
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 s.writes.append(path)
+                if path == "led/out/brightness" and data["value"] == 42:
+                    time.sleep(1)  # Already executing when the admission deadline passes.
                 s.values[path] = data
                 if s.reject:
                     s.reject = False
@@ -139,6 +144,19 @@ async def run(cli, path, s):
             await raw(port, "reset", 404, token, {})
             await raw(port, "led/mode", 400, token, {"mode": "invalid"})
             await raw(port, "led/out/brightness", 400, token, {"value": 300, "type": "A"})
+            # Block the owner after it has started a read. A queued write
+            # must expire before this read completes, without reaching the lamp.
+            slow = asyncio.create_task(raw(port, "led/color", 200, token))
+            async with asyncio.timeout(3):
+                while not getattr(s, "read_started", False):
+                    await asyncio.sleep(0.01)
+            before = len(s.writes)
+            await raw(port, "led/out/brightness", 503, token, {"value": 35, "type": "A"})
+            assert not slow.done()
+            await slow
+            await a.get_mode()
+            assert len(s.writes) == before
+            await a.set_mode("movie")
             await a.set_mode("rt")
             # HA immediately refreshes the coordinator, starting with gestalt.
             assert (await a.get_details())["device_name"] == "Test"
@@ -222,6 +240,10 @@ async def run(cli, path, s):
             write(port, original.replace("follow_rt: true", "follow_rt: false"))
             wait_for("manual", lambda: status()["targets"])
             m = client(port)
+            before = len(s.writes)
+            await m.set_brightness(42)
+            assert len(s.writes) == before + 1
+            await m.set_brightness(70)
             await m.set_mode("playlist")
             count = s.sessions
             state = active()
@@ -278,6 +300,7 @@ if __name__ == "__main__":
         s.reject = False
         s.values = {
             "led/out/brightness": {"mode": "enabled", "value": 100},
+            "led/color": {"red": 0},
             "movies": {"movies": [{"id": 1, "name": "test"}]},
             "movies/current": {"id": 1},
         }

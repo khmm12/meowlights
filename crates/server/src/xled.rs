@@ -1,5 +1,6 @@
 //! XLED listeners are independent of the private API. A route is bound to
 //! exactly one UID, including requests already reading a body during reload.
+mod dispatch;
 mod http;
 use crate::Output;
 use anyhow::{Context, Result};

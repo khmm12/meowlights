@@ -7,7 +7,10 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use follow::FollowLease;
 use meowlights_player::{play_clock, slot_at};
 use meowlights_studio::{Prepared, Workspace};
-use meowlights_twinkly::{Connection, Controller, RtOwnership, Sender, bridge::Bridge};
+use meowlights_twinkly::{
+    Connection, Controller, RtOwnership, Sender,
+    bridge::{Bridge, Command},
+};
 use serde_json::{Value, json};
 use std::{
     cell::{OnceCell, RefCell},
@@ -20,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use timeline::Timeline;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 #[derive(Default)]
 pub(crate) struct Counters {
@@ -150,7 +153,7 @@ struct Session {
 }
 #[derive(Default)]
 pub(crate) struct Player {
-    pub bridge: Arc<Bridge>,
+    bridge: Arc<Bridge>,
     manual: Option<Arc<Mutex<Controller>>>,
     active: Option<Session>,
     following: Option<follow::Follower>,
@@ -191,14 +194,44 @@ impl Player {
         Ok(())
     }
 
-    pub fn idle_controller(&mut self) -> Option<Arc<Mutex<Controller>>> {
+    // Only an unsubmitted command may be retried during an owner handoff.
+    pub(crate) fn submit(
+        &mut self,
+        command: Command,
+        begin: impl FnOnce() -> bool + Send + 'static,
+        tx: oneshot::Sender<Result<Value>>,
+    ) -> Option<Command> {
         if self.active.as_ref().is_some_and(|s| s.worker.is_finished()) {
             self.finish();
         }
-        if self.active.is_none() && !self.closed && !self.draining {
-            self.manual.clone()
-        } else {
+        if self.active.is_none()
+            && !self.closed
+            && !self.draining
+            && let Some(owner) = &self.manual
+        {
+            let Ok(mut controller) = owner.clone().try_lock_owned() else {
+                return Some(command);
+            };
+            let totals = self.totals.clone();
+            tokio::task::spawn_blocking(move || {
+                if !tx.is_closed() && begin() {
+                    let result = controller
+                        .connect_counted(&totals.reauthentications)
+                        .execute(command);
+                    drop(controller);
+                    let _ = tx.send(result);
+                }
+            });
             None
+        } else {
+            self.bridge.submit(
+                command,
+                tx,
+                move |tx| !tx.is_closed() && begin(),
+                |tx, result| {
+                    let _ = tx.send(result);
+                },
+            )
         }
     }
 
