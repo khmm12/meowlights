@@ -50,6 +50,7 @@ pub struct Settings {
     pub fps: u32,
 }
 struct Service {
+    library: Workspace,
     shutdown: Arc<AtomicBool>,
     fps: u32,
     state: PathBuf,
@@ -79,7 +80,7 @@ impl Output {
         status["role"] = json!(role);
         status["instance"] = json!(self.deck.instance);
         status["live"] = json!(self.deck.device.is_some());
-        status["target"] = self.deck.library.target.info.clone();
+        status["target"] = self.deck.target.info.clone();
         status["approved"] = json!(
             self.deck
                 .approved
@@ -91,23 +92,27 @@ impl Output {
     }
 }
 impl Service {
-    fn open(settings: Settings, shutdown: Arc<AtomicBool>) -> Result<Self> {
-        let outputs = rig::load(&settings)?;
+    fn open(
+        settings: Settings,
+        shutdown: Arc<AtomicBool>,
+        managed: Option<managed::Managed>,
+    ) -> Result<Self> {
+        let outputs = if managed.is_some() {
+            Vec::new()
+        } else {
+            rig::load(&settings)?
+        };
         Ok(Self {
             shutdown,
             outputs: outputs.into_iter().map(Arc::new).collect(),
-            managed: None,
+            managed,
+            library: Workspace::open(&settings.state.join("library"))?,
             fps: settings.fps,
             state: settings.state,
             limit: Arc::new(Semaphore::new(4)),
             stop_slots: Arc::new(Semaphore::new(2)),
             status_slots: Arc::new(Semaphore::new(2)),
         })
-    }
-    // All workspaces point at the same immutable revision store. Listing,
-    // pulling and pushing canonical projects do not consult any geometry.
-    fn library(&self) -> &Workspace {
-        &self.outputs[0].deck.library
     }
     fn snapshot(&self) -> Vec<Arc<Output>> {
         match &self.managed {
@@ -142,7 +147,7 @@ impl Service {
             owners.push((
                 output,
                 revision,
-                Controller::acquire(pin, &deck.library.target.map)?,
+                Controller::acquire(pin, &deck.target.map)?,
             ));
         }
         for (output, revision, owner) in owners {

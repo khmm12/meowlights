@@ -1,6 +1,6 @@
 //! One writer prepares immutable players off the playback path. Only an idle
 //! output can be replaced; other sessions and their controller leases survive.
-use super::{Deck, Output, Player, Service, Workspace, auth};
+use super::{Deck, Output, Player, Service, auth};
 use crate::devices::{self, Device, Edit, Registry};
 use anyhow::{Context, Result, ensure};
 use meowlights_protocol::DeviceCommand as Command;
@@ -227,7 +227,7 @@ impl Managed {
             if entry.output.deck.follow.is_some() && !transfer && renamed.is_none() {
                 let Ok(held) = Controller::acquire(
                     deck.device.as_deref().expect("managed pin"),
-                    &deck.library.target.map,
+                    &deck.target.map,
                 ) else {
                     continue;
                 };
@@ -290,7 +290,7 @@ impl Entry {
                 let mut lease = previous.context("missing owner")?;
                 lease.controller = lease.controller.rebind(
                     deck.device.as_deref().context("missing pin")?,
-                    &deck.library.target.map,
+                    &deck.target.map,
                 )?;
                 lease
             }
@@ -309,14 +309,13 @@ impl Entry {
     fn build(svc: &Service, id: &str, config: &Device) -> Result<Self> {
         let geometry = config.geometry()?;
         let target = Target::from_capture(&geometry, false)?;
-        let library = Workspace::open(&svc.state.join("library"), target)?;
-        let prepared = config.prepare(&library, svc.fps)?;
+        let prepared = config.prepare(&svc.library, &target, svc.fps)?;
         let deck = Deck {
             sync: None,
             follow: config
                 .following()
                 .then_some(meowlights_config::Follow::Playlist),
-            library,
+            target,
             approved: BTreeMap::new(),
             device: Some(config.pin()?),
             instance: auth::random()?,

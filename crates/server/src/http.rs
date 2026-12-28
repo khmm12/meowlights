@@ -72,7 +72,7 @@ impl Service {
             return encode(auth::redeem(&self.state, auth).map_err(denied)?);
         }
         let (grant, role) = self.authorize(action, auth)?;
-        let library = self.library();
+        let library = &self.library;
         let reply = match action {
             "config" => self
                 .managed

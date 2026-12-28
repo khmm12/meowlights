@@ -26,12 +26,12 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     fs::write(&asset, "return function() return 7,3,1,0 end")?;
     let mut portable = settings(dir);
     portable.allow.push(score.clone());
-    assert!(Service::open(portable, Arc::default()).is_err());
+    assert!(Service::open(portable, Arc::default(), None).is_err());
 
     let open = || {
         let mut cfg = settings(dir);
         cfg.allow_show.push(score.clone());
-        Service::open(cfg, Arc::default())
+        Service::open(cfg, Arc::default(), None)
     };
     let service = open()?;
     let before = service.status(Role::Reader);
@@ -39,7 +39,7 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     assert_eq!(item["source"], "local_show");
     assert_eq!(item["revision"], item["score_sha256"]);
     assert_eq!(item["frames"], 12);
-    assert!(service.library().revisions()?.is_empty());
+    assert!(service.library.revisions()?.is_empty());
     assert!(!before.to_string().contains("local.lua"));
     fs::write(&asset, "return function() return 0,0,9,0 end")?;
     assert_eq!(service.status(Role::Reader), before);
@@ -48,7 +48,7 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     assert_eq!(item["prefetch_frames"], 24);
     assert!(item.get("wire_sha256").is_none());
     let prepared = &service.outputs[0].deck.approved[item["revision"].as_str().unwrap()];
-    let map = &service.outputs[0].deck.library.target.map;
+    let map = &service.outputs[0].deck.target.map;
     let mut frame = vec![0; map.leds() * 4];
     prepared
         .snapshot
@@ -69,7 +69,7 @@ fn follow_rejects_ambiguous_policy_before_opening_inputs() {
         cfg.device = device.then(|| "unused".into());
         cfg.allow = vec!["unused".into(); projects];
         cfg.allow_show = vec!["unused".into(); shows];
-        let Err(error) = Service::open(cfg, Arc::default()) else {
+        let Err(error) = Service::open(cfg, Arc::default(), None) else {
             panic!("unexpected approval")
         };
         assert!(error.to_string().contains("--follow-playlist"));
@@ -80,7 +80,7 @@ fn rig(dir: &Path, targets: Value) -> Result<Service> {
     fs::write(&file, json!({"version":1,"targets":targets}).to_string())?;
     let mut cfg = settings(dir);
     cfg.rig = Some(file);
-    Service::open(cfg, Arc::default())
+    Service::open(cfg, Arc::default(), None)
 }
 
 #[test]
@@ -190,8 +190,12 @@ fn clocks_only_shared_within_compatible_groups() -> Result<()> {
 #[test]
 fn managed_server_has_no_default_device_and_refuses_remote_paths() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut svc = Service::open(settings(tmp.path()), Arc::default())?;
-    svc.managed = Some(managed::Managed::new(Default::default()));
+    let svc = Service::open(
+        settings(tmp.path()),
+        Arc::default(),
+        Some(managed::Managed::new(Default::default())),
+    )?;
+    assert!(svc.outputs.is_empty());
     assert!(svc.output(None).is_none());
     assert_eq!(svc.status(Role::Reader)["targets"], json!([]));
     for req in [

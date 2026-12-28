@@ -72,10 +72,9 @@ impl Managed {
                 && !current.get(id).is_some_and(|old| old.can_transfer(e))
             {
                 let deck = &e.output.deck;
-                let Ok(owner) = Controller::acquire(
-                    deck.device.as_deref().expect("pinned"),
-                    &deck.library.target.map,
-                ) else {
+                let Ok(owner) =
+                    Controller::acquire(deck.device.as_deref().expect("pinned"), &deck.target.map)
+                else {
                     return;
                 };
                 leases.insert(id, owner.into());

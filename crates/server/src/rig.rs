@@ -5,12 +5,12 @@ use crate::sessions::Timeline;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
 use meowlights_protocol::valid_target;
-use meowlights_studio::{DEMO, Prefetch, Project, Target, Workspace, bounded, parent};
+use meowlights_studio::{DEMO, Prefetch, Project, Target, bounded, parent};
 use meowlights_twinkly::Controller;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -109,7 +109,7 @@ pub(super) fn load(settings: &Settings) -> Result<Vec<Output>> {
             .sync
             .as_ref()
             .map(|name| groups.entry(name.clone()).or_default());
-        let output = track.freeze(&settings.state, settings.fps, &mut budget, group)?;
+        let output = track.freeze(settings.fps, &mut budget, group)?;
         outputs.push(output);
     }
     ensure!(
@@ -120,19 +120,13 @@ pub(super) fn load(settings: &Settings) -> Result<Vec<Output>> {
         o.deck
             .device
             .as_deref()
-            .map(|pin| (pin, o.deck.library.target.map.leds()))
+            .map(|pin| (pin, o.deck.target.map.leds()))
     }))?;
     Ok(outputs)
 }
 
 impl Track {
-    fn freeze(
-        self,
-        state: &Path,
-        fps: u32,
-        budget: &mut usize,
-        group: Option<&mut Group>,
-    ) -> Result<Output> {
+    fn freeze(self, fps: u32, budget: &mut usize, group: Option<&mut Group>) -> Result<Output> {
         let Self {
             id,
             map,
@@ -158,17 +152,16 @@ impl Track {
             "device requires a saved map and at least one approved show"
         );
         let target = Target::from_capture(&geometry, simulated)?;
-        let library = Workspace::open(&state.join("library"), target)?;
         let mut approved = BTreeMap::new();
         // File paths come only from the local CLI or a trusted rig. In particular,
         // never retry a malformed portable project as a filesystem score.
         let prefetch = Prefetch::default();
         let projects = allow
             .iter()
-            .map(|file| Project::parse(&bounded(file)?)?.prepare(&library.target, fps, prefetch));
+            .map(|file| Project::parse(&bounded(file)?)?.prepare(&target, fps, prefetch));
         let shows = allow_show
             .iter()
-            .map(|file| library.target.prepare_local_show(file, fps, prefetch));
+            .map(|file| target.prepare_local_show(file, fps, prefetch));
         for prepared in projects.chain(shows) {
             let prepared = prepared?;
             *budget = budget
@@ -196,7 +189,7 @@ impl Track {
         let deck = Arc::new(Deck {
             sync: clock,
             follow: follow_playlist.then_some(meowlights_config::Follow::Playlist),
-            library,
+            target,
             approved,
             device,
             instance: auth::random()?,

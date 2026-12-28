@@ -79,13 +79,14 @@ pub fn run_with_options(
                 && !settings.follow_playlist),
         "choose managed devices or a static rig, not both"
     );
-    let mut service = Service::open(settings, shutdown.clone())?;
-    if options.manage_devices || files.is_some() {
+    let managed = if options.manage_devices || files.is_some() {
         let mut manager = managed::Managed::new(options.discovery);
         manager.files = files;
-        service.managed = Some(manager);
-    }
-    let service = Arc::new(service);
+        Some(manager)
+    } else {
+        None
+    };
+    let service = Arc::new(Service::open(settings, shutdown.clone(), managed)?);
     let _advertisement = options
         .advertise
         .as_deref()

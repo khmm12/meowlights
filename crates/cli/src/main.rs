@@ -209,7 +209,7 @@ fn main() {
                     meowlights_mcp::connected(&workspace, meowlights_client::Client::open(&path)?)
                 } else {
                     let target = Target::open(map.as_deref())?;
-                    meowlights_mcp::serve(Workspace::open(&workspace, target)?)
+                    meowlights_mcp::serve(Workspace::open(&workspace)?, target)
                 }
             });
         if let Err(e) = result {
@@ -257,12 +257,12 @@ fn run(cmd: Action) -> Result<Value> {
             import_into,
         } => {
             let project = Project::parse(&bounded(&file)?)?;
-            let target = Target::open(map.as_deref())?;
             if let Some(dir) = import_into {
-                let mut info = Workspace::open(&dir, target)?.store(&project)?;
+                let mut info = Workspace::open(&dir)?.store(&project)?;
                 info["ok"] = json!(true);
                 return Ok(info);
             }
+            let target = Target::open(map.as_deref())?;
             let mut outputs = std::collections::BTreeSet::new();
             for path in preview.iter().chain(&sheet).chain(&export) {
                 ensure!(

@@ -186,7 +186,7 @@ impl Listeners {
 #[tokio::test]
 async fn busy_player_preserves_only_an_already_attached_route() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let service = crate::Service::open(crate::tests::settings(dir.path()), Arc::default())?;
+    let service = crate::Service::open(crate::tests::settings(dir.path()), Arc::default(), None)?;
     let output = &service.outputs[0];
     let socket = TcpListener::bind("127.0.0.1:0")?;
     socket.set_nonblocking(true)?;

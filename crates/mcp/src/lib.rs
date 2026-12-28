@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_client::Client;
 use meowlights_protocol::Role;
-use meowlights_studio::{Project, Score, Workspace};
+use meowlights_studio::{Project, Score, Target, Workspace};
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -69,9 +69,9 @@ struct Sample {
     seed: Option<u32>,
 }
 impl Sample {
-    fn render(&self, w: &Workspace) -> Result<meowlights_studio::Render> {
+    fn render(&self, w: &Workspace, target: &Target) -> Result<meowlights_studio::Render> {
         w.load(&self.revision)?.render(
-            &w.target,
+            target,
             self.fps.unwrap_or(30),
             Some((&self.name, self.seconds, self.seed.unwrap_or(42))),
         )
@@ -125,7 +125,8 @@ struct Studio {
     remote: Option<Arc<Client>>,
     // Empty until the first registration and reconnect: never manufacture a
     // default target for a managed server without a map.
-    workspaces: Arc<[Workspace]>,
+    targets: Arc<[Target]>,
+    workspace: Arc<Workspace>,
     slot: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
@@ -143,27 +144,26 @@ const NO_TARGETS: &str = "no targets in this session; reconnect after adding a d
 
 impl Studio {
     fn select(&self, target: Option<&str>) -> Result<usize> {
-        let first = self.workspaces.first().context(NO_TARGETS)?;
+        let first = self.targets.first().context(NO_TARGETS)?;
         match target {
             Some(id) => self
-                .workspaces
+                .targets
                 .iter()
-                .position(|w| w.target.info["id"].as_str() == Some(id))
+                .position(|t| t.info["id"].as_str() == Some(id))
                 .context("unknown target; call list_targets"),
-            None if first.target.info.get("id").is_none() => Ok(0),
+            None if first.info.get("id").is_none() => Ok(0),
             None => bail!("target required on a rig; call list_targets"),
         }
     }
 
     async fn online(
         &self,
-        f: impl FnOnce(&Client, Option<&Workspace>) -> Result<Value> + Send + 'static,
+        f: impl FnOnce(&Client, &Workspace) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
         let Some(client) = self.remote.clone() else {
             return error("offline session".into());
         };
-        let workspaces = self.workspaces.clone();
-        self.worker(move || Ok(CallToolResult::structured(f(&client, workspaces.first())?)))
+        self.job(move |w| Ok(CallToolResult::structured(f(&client, w)?)))
             .await
     }
 
@@ -180,43 +180,29 @@ impl Studio {
 
     async fn target_job(
         &self,
-        target: Result<usize>,
-        f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
+        selected: Result<usize>,
+        f: impl FnOnce(&Workspace, &Target) -> Result<CallToolResult> + Send + 'static,
     ) -> CallToolResult {
-        match target {
-            Ok(index) => self.job_at(index, f).await,
-            Err(e) => error(e.to_string()),
-        }
+        let index = match selected {
+            Ok(index) => index,
+            Err(e) => return error(e.to_string()),
+        };
+        let targets = self.targets.clone();
+        self.job(move |w| f(w, &targets[index])).await
     }
 
     async fn job(
         &self,
         f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
     ) -> CallToolResult {
-        self.job_at(0, f).await
-    }
-
-    async fn job_at(
-        &self,
-        index: usize,
-        f: impl FnOnce(&Workspace) -> Result<CallToolResult> + Send + 'static,
-    ) -> CallToolResult {
-        let workspaces = self.workspaces.clone();
-        self.worker(move || f(workspaces.get(index).context(NO_TARGETS)?))
-            .await
-    }
-
-    // Never block the protocol loop. Keep the permit until the worker actually exits.
-    async fn worker(
-        &self,
-        f: impl FnOnce() -> Result<CallToolResult> + Send + 'static,
-    ) -> CallToolResult {
+        let workspace = self.workspace.clone();
+        // Never block the protocol loop. Keep the permit until the worker actually exits.
         let Ok(permit) = self.slot.clone().try_acquire_owned() else {
             return error("studio busy; retry serially".into());
         };
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            f()
+            f(&workspace)
         })
         .await
         {
@@ -232,7 +218,7 @@ impl Studio {
         description = "List this session's pinned geometries and output IDs. No discovery. Reconnect after adding devices or changing maps."
     )]
     fn list_targets(&self) -> CallToolResult {
-        let targets: Vec<_> = self.workspaces.iter().map(|w| &w.target.info).collect();
+        let targets: Vec<_> = self.targets.iter().map(|t| &t.info).collect();
         CallToolResult::structured(json!({"targets":targets}))
     }
     #[tool(
@@ -240,7 +226,7 @@ impl Studio {
     )]
     fn inspect_layout(&self, Parameters(p): Parameters<TargetChoice>) -> CallToolResult {
         match self.select(p.target.as_deref()) {
-            Ok(index) => CallToolResult::structured(self.workspaces[index].target.info.clone()),
+            Ok(index) => CallToolResult::structured(self.targets[index].info.clone()),
             Err(e) => error(e.to_string()),
         }
     }
@@ -262,9 +248,9 @@ impl Studio {
         description = "Validate and sample an effect, static mask or dynamic shader without saving. Lua has math only. Effects return function(x,y,z,u,t,seed) yielding r,g,b,w in 0..255; .mask.lua uses function(x,y,z,u) yielding one arrival in [0,1]; .shader.lua uses function(x,y,z,u,p,from,to) yielding r,g,b,w in 0..255 with normalized progress p and from/to tables keyed r,g,b,w."
     )]
     async fn validate_effect(&self, Parameters(p): Parameters<Asset>) -> CallToolResult {
-        self.target_job(self.select(p.target.as_deref()), move |w| {
+        self.target_job(self.select(p.target.as_deref()), move |_, target| {
             Ok(CallToolResult::structured(Project::validate(
-                &w.target, &p.name, &p.source,
+                target, &p.name, &p.source,
             )?))
         })
         .await
@@ -273,9 +259,9 @@ impl Studio {
         description = "Create or replace one asset. Omit revision for first save only. Use the returned revision on your next call."
     )]
     async fn save_effect(&self, Parameters(p): Parameters<Save>) -> CallToolResult {
-        self.target_job(self.select(p.asset.target.as_deref()), move |w| {
+        self.target_job(self.select(p.asset.target.as_deref()), move |w, target| {
             let mut draft = w.draft(p.revision.as_deref())?;
-            draft.set_effect(&w.target, p.asset.name, p.asset.source)?;
+            draft.set_effect(target, p.asset.name, p.asset.source)?;
             Ok(CallToolResult::structured(w.store(&draft)?))
         })
         .await
@@ -284,8 +270,8 @@ impl Studio {
         description = "Measure movement, seam, brightness jumps and coverage for a complete effect loop."
     )]
     async fn analyze_effect(&self, Parameters(p): Parameters<Sample>) -> CallToolResult {
-        self.target_job(self.select(p.target.as_deref()), move |w| {
-            Ok(CallToolResult::structured(p.render(w)?.info))
+        self.target_job(self.select(p.target.as_deref()), move |w, target| {
+            Ok(CallToolResult::structured(p.render(w, target)?.info))
         })
         .await
     }
@@ -293,10 +279,12 @@ impl Studio {
         description = "Render effect metrics and eight JPEG panels in time order; optional local MP4."
     )]
     async fn preview_effect(&self, Parameters(p): Parameters<EffectPreview>) -> CallToolResult {
-        self.target_job(self.select(p.sample.target.as_deref()), move |w| {
-            Ok(image(
-                w.preview(p.sample.render(w)?, p.video.unwrap_or(false))?,
-            ))
+        self.target_job(self.select(p.sample.target.as_deref()), move |w, target| {
+            Ok(image(w.preview(
+                target,
+                p.sample.render(w, target)?,
+                p.video.unwrap_or(false),
+            )?))
         })
         .await
     }
@@ -315,15 +303,15 @@ impl Studio {
         description = "Render a full playlist cycle including fades. Return metrics and a JPEG contact sheet; optional local MP4."
     )]
     async fn preview_playlist(&self, Parameters(p): Parameters<ShowPreview>) -> CallToolResult {
-        self.target_job(self.select(p.target.as_deref()), move |w| {
+        self.target_job(self.select(p.target.as_deref()), move |w, target| {
             let project = w.load(&p.revision)?;
             let fps = p.fps.unwrap_or(30);
             let video = p.video.unwrap_or(false);
             if video {
                 project.check_video_budget(fps)?;
             }
-            let render = project.render(&w.target, fps, None)?;
-            Ok(image(w.preview(render, video)?))
+            let render = project.render(target, fps, None)?;
+            Ok(image(w.preview(target, render, video)?))
         })
         .await
     }
@@ -344,15 +332,14 @@ impl Studio {
         description = "Copy a remote revision into the local workspace without executing it. Review code before rendering."
     )]
     async fn pull_project(&self, Parameters(p): Parameters<Revision>) -> CallToolResult {
-        self.online(move |c, w| w.context(NO_TARGETS)?.store(&c.pull(&p.revision)?))
+        self.online(move |c, w| w.store(&c.pull(&p.revision)?))
             .await
     }
     #[tool(
         description = "Send a local revision to the shared private library. Does not approve or play anything."
     )]
     async fn push_project(&self, Parameters(p): Parameters<Revision>) -> CallToolResult {
-        self.online(move |c, w| c.push(&w.context(NO_TARGETS)?.load(&p.revision)?))
-            .await
+        self.online(move |c, w| c.push(&w.load(&p.revision)?)).await
     }
     #[tool(
         description = "Start an approved revision on an idle player only on explicit request. May control real lights! Pass current instance from player_status, then verify state and frames."
@@ -377,16 +364,18 @@ impl ServerHandler for Studio {
             .with_instructions(if self.remote.is_some(){"Local authoring with a paired library. For a rig, use the exact ID from list_targets for map-dependent tools and playback controls; player_status without a target lists all outputs. Pulling is not approval. Keep local drafts private unless asked. Never discover, register, assign, refresh or control lights without an explicit request. Reconnect after adding a device. Before playback, verify live flag, approved revision, instance and session via player_status."}else{"Offline only. Inspect layout, save effects serially chaining revision digests, review previews, then save and preview the playlist. No publishing or device access."})
     }
 }
-pub fn serve(workspace: Workspace) -> Result<()> {
-    launch(vec![workspace], None, None, false)
+pub fn serve(workspace: Workspace, target: Target) -> Result<()> {
+    launch(workspace, vec![target], None, None, false)
 }
 pub fn connected(path: &std::path::Path, c: Client) -> Result<()> {
     let (role, targets, config) = c.setup_with_config()?;
-    let workspaces = targets
-        .into_iter()
-        .map(|target| Workspace::open(path, target))
-        .collect::<Result<Vec<_>>>()?;
-    launch(workspaces, Some(Arc::new(c)), Some(role), config)
+    launch(
+        Workspace::open(path)?,
+        targets,
+        Some(Arc::new(c)),
+        Some(role),
+        config,
+    )
 }
 fn routes(role: Option<Role>, config: bool) -> ToolRouter<Studio> {
     let mut tool_router = Studio::tool_router();
@@ -413,14 +402,16 @@ fn routes(role: Option<Role>, config: bool) -> ToolRouter<Studio> {
     tool_router
 }
 fn launch(
-    workspaces: Vec<Workspace>,
+    workspace: Workspace,
+    targets: Vec<Target>,
     remote: Option<Arc<Client>>,
     role: Option<Role>,
     config: bool,
 ) -> Result<()> {
     let studio = Studio {
         remote,
-        workspaces: workspaces.into(),
+        workspace: Arc::new(workspace),
+        targets: targets.into(),
         slot: Arc::new(Semaphore::new(1)),
         tool_router: routes(role, config),
     };
@@ -445,7 +436,8 @@ mod tests {
     fn empty_managed_library_is_not_a_simulated_player() {
         let studio = Studio {
             remote: None,
-            workspaces: Arc::new([]),
+            workspace: Arc::new(Workspace::open(std::path::Path::new(".")).unwrap()),
+            targets: Arc::new([]),
             slot: Arc::new(Semaphore::new(1)),
             tool_router: routes(Some(Role::Operator), false),
         };

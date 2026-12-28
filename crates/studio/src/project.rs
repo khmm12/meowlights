@@ -183,7 +183,6 @@ impl Project {
 /// Immutable project snapshots. Clients pass digests, never directories or paths.
 pub struct Workspace {
     root: PathBuf,
-    pub target: Target,
 }
 // Do not rely on last-close semantics: another thread may be spawning a
 // subprocess and still hold a duplicate when the next job starts.
@@ -194,11 +193,10 @@ impl Drop for WriterGuard {
     }
 }
 impl Workspace {
-    pub fn open(root: &Path, target: Target) -> Result<Self> {
+    pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
         Ok(Self {
             root: root.canonicalize()?,
-            target,
         })
     }
     pub fn draft(&self, revision: Option<&str>) -> Result<Project> {
@@ -305,10 +303,15 @@ impl Workspace {
         info["project"] = json!(path);
         Ok(info)
     }
-    pub fn preview(&self, mut render: Render, movie: bool) -> Result<(Value, Vec<u8>)> {
+    pub fn preview(
+        &self,
+        target: &Target,
+        mut render: Render,
+        movie: bool,
+    ) -> Result<(Value, Vec<u8>)> {
         let _lock = self.lock()?;
         self.check_capacity(0, 1)?;
-        let sheet = video::sheet(&self.target.map, &render.data)?;
+        let sheet = video::sheet(&target.map, &render.data)?;
         let dir = tempfile::Builder::new()
             .prefix("preview-")
             .tempdir_in(&self.root)?;
@@ -317,11 +320,11 @@ impl Workspace {
         render.info["sheet"] = json!(jpeg);
         if movie {
             ensure!(
-                render.data.len() / (self.target.map.leds() * 4) <= 3600,
+                render.data.len() / (target.map.leds() * 4) <= 3600,
                 "MCP video limit is 3600 frames; lower fps, shorten the show or use project CLI"
             );
             let path = dir.path().join("preview.mp4");
-            video::encode(&self.target.map, &render.data, render.fps, &path)?;
+            video::encode(&target.map, &render.data, render.fps, &path)?;
             render.info["video"] = json!(path);
         }
         self.check_capacity(0, 0)?;
@@ -536,7 +539,7 @@ mod tests {
     #[test]
     fn quota_and_writer_lock_do_not_overwrite() {
         let dir = tempfile::tempdir().unwrap();
-        let w = Workspace::open(dir.path(), Target::open(None).unwrap()).unwrap();
+        let w = Workspace::open(dir.path()).unwrap();
         let p = Project::parse(
             br#"{"version":1,"effects":{"a.lua":"return function() return 1,2,3,4 end"}}"#,
         )
@@ -554,7 +557,7 @@ mod tests {
     #[test]
     fn release_is_independent_of_other_file_descriptors() {
         let dir = tempfile::tempdir().unwrap();
-        let w = Workspace::open(dir.path(), Target::open(None).unwrap()).unwrap();
+        let w = Workspace::open(dir.path()).unwrap();
         let guard = w.lock().unwrap();
         let _other = guard.0.try_clone().unwrap();
         drop(guard);

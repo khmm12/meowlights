@@ -6,7 +6,7 @@ use super::auth::random;
 use anyhow::{Context, Result, ensure};
 pub(crate) use follow::FollowLease;
 use meowlights_player::{play_clock, slot_at};
-use meowlights_studio::{Prepared, Workspace};
+use meowlights_studio::{Prepared, Target};
 use meowlights_twinkly::{
     Connection, Controller, RtOwnership, Sender,
     bridge::{Bridge, Command},
@@ -39,7 +39,7 @@ pub(crate) struct Counters {
 }
 
 pub(crate) struct Deck {
-    pub library: Workspace,
+    pub target: Target,
     pub follow: Option<meowlights_config::Follow>,
     pub device: Option<Vec<u8>>,
     pub approved: BTreeMap<String, Prepared>,
@@ -80,7 +80,7 @@ impl Playback {
         bridge: &Arc<Bridge>,
     ) -> Result<()> {
         let program = &deck.approved[&self.revision];
-        let map = &deck.library.target.map;
+        let map = &deck.target.map;
         buffer::with_buffer(program, map, totals, |mut frames| {
             // Prepare the local start before acquiring RT. A late join can
             // seek outside the buffer, but only after a successful preflight.
@@ -192,7 +192,7 @@ impl Player {
         if !self.holds_controller() && self.active.is_none() {
             self.adopt(Controller::acquire(
                 deck.device.as_deref().context("missing pin")?,
-                &deck.library.target.map,
+                &deck.target.map,
             )?);
         }
         Ok(())

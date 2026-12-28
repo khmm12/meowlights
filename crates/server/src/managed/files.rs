@@ -1,6 +1,6 @@
 //! Adapter for a YAML installation. Only saved enrollment records come from
 //! devices.json. No generated score or assignment is persisted to server state.
-use super::{Deck, Desired, Entries, Entry, Managed, Service, Workspace, auth, devices};
+use super::{Deck, Desired, Entries, Entry, Managed, Service, auth, devices};
 use crate::{sessions::Timeline, xled};
 use anyhow::{Context, Result, ensure};
 use meowlights_config::{self as config, Installation, Tree};
@@ -168,14 +168,13 @@ impl Managed {
                 (_, sync) => {
                     let geometry = device.geometry()?;
                     let target = Target::from_capture(&geometry, false)?;
-                    let library = Workspace::open(&svc.state.join("library"), target)?;
                     let prepared = track
-                        .map(|t| t.prepare(&library.target, svc.fps, config.root.server.prefetch))
+                        .map(|t| t.prepare(&target, svc.fps, config.root.server.prefetch))
                         .transpose()
                         .with_context(|| format!("devices.{id}"))?;
                     let deck = Deck {
                         follow: b.follow(),
-                        library,
+                        target,
                         device: Some(device.pin()?),
                         approved: BTreeMap::new(),
                         sync,
@@ -375,7 +374,7 @@ fn sync_group_reuses_every_member_before_preparation_or_replaces_all() -> Result
     use std::fs;
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    let mut svc = Service::open(crate::tests::settings(dir), Arc::default())?;
+    let mut svc = Service::open(crate::tests::settings(dir), Arc::default(), None)?;
     let managed = Managed::new(Default::default());
     let path = dir.join("meowlights.yaml");
     fs::create_dir(dir.join("effects"))?;
@@ -415,10 +414,10 @@ devices:
     };
     let original = build(&svc, 7501)?;
     *managed.running.write().unwrap() = original.clone();
-    // Any new preparation would fail opening a workspace below a regular file.
-    svc.state = path.clone();
+    // An invalid frame rate would fail any new track preparation.
+    svc.fps = 0;
     let reused = build(&svc, 7502)?;
-    svc.state = dir.to_owned();
+    svc.fps = 12;
     fs::write(
         dir.join("playlists/one.yaml"),
         "version: 1\nscenes:\n  - effect: red\n    seed: 7\n    duration: 1s\n",

@@ -39,8 +39,17 @@ async def session(cli, profile, stage):
             if not bad:
                 return json.loads(text)
 
-        if stage == "author":
+        if stage in ("reader", "author"):
             assert not tools.intersection(TOOLS)
+            assert not (await call("list_targets"))["targets"]
+            [rev] = (await call("list_projects"))["revisions"]
+            assert (await call("pull_project", revision=rev))["revision"] == rev
+            assert (await call("read_effect", revision=rev, name="wave.lua"))["source"]
+            await call("preview_playlist", revision=rev, bad=True)
+            if stage == "author":
+                assert (await call("push_project", revision=rev))["revision"] == rev
+            else:
+                assert "push_project" not in tools
             return
         assert TOOLS.issubset(tools), tools
         if stage == "add":
@@ -69,10 +78,12 @@ def exercise(cli):
         broadcast(pin) as fixture,
         cli.server("--manage-devices", *fixture),
     ):
-        invite, author = cli.root / "invite", cli.root / "author.json"
-        cli.admin("invite", "--role", "author", "-o", invite)
-        cli.run("pair", invite, "--profile", author)
-        asyncio.run(session(cli, author, "author"))
+        cli.remote("push", cli.root / "fir.json")
+        for role in ("reader", "author"):
+            invite, profile = cli.root / f"{role}.invite", cli.root / f"{role}.json"
+            cli.admin("invite", "--role", role, "-o", invite)
+            cli.run("pair", invite, "--profile", profile)
+            asyncio.run(session(cli, profile, role))
         asyncio.run(session(cli, cli.profile, "add"))
         asyncio.run(session(cli, cli.profile, "assign"))
         assert s.sessions == 1 and not s.writes and not s.frames

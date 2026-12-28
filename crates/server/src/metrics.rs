@@ -15,7 +15,7 @@ struct Sample<'a> {
 }
 impl Service {
     pub(super) fn metrics(&self) -> Result<String> {
-        let count = self.library().revisions()?.len();
+        let count = self.library.revisions()?.len();
         let outputs = self.snapshot();
         let samples: Vec<_> = outputs
             .iter()
@@ -117,7 +117,7 @@ impl Service {
             "leds",
             "gauge",
             "Output addresses in the render target.",
-            s.output.deck.library.target.map.leds()
+            s.output.deck.target.map.leds()
         );
         series!(
             s,

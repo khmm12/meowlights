@@ -66,24 +66,25 @@ impl Device {
     pub(crate) fn following(&self) -> bool {
         self.assignment.as_ref().is_some_and(|a| a.follow_playlist)
     }
-    pub(crate) fn prepare(&self, library: &Workspace, fps: u32) -> Result<Option<Prepared>> {
+    pub(crate) fn prepare(
+        &self,
+        library: &Workspace,
+        target: &Target,
+        fps: u32,
+    ) -> Result<Option<Prepared>> {
         let Some(a) = &self.assignment else {
             return Ok(None);
         };
         let prefetch = Prefetch::default();
         let prepared = match &a.source {
-            Source::Project(hash) => library
-                .load(hash)?
-                .prepare(&library.target, fps, prefetch)?,
+            Source::Project(hash) => library.load(hash)?.prepare(target, fps, prefetch)?,
             Source::Show { path, revision } => {
                 let snapshot = Snapshot::load(path)?;
                 ensure!(
                     snapshot.fingerprint() == *revision,
                     "local score changed; assign the reviewed version again"
                 );
-                library
-                    .target
-                    .prepare_local_snapshot(snapshot, fps, prefetch)?
+                target.prepare_local_snapshot(snapshot, fps, prefetch)?
             }
         };
         Ok(Some(prepared))
@@ -148,12 +149,10 @@ impl Registry {
     }
     fn validate_shows(&self, state: &Path) -> Result<()> {
         let mut budget = BUDGET;
+        let library = Workspace::open(&state.join("library"))?;
         for d in self.devices.values() {
-            let w = Workspace::open(
-                &state.join("library"),
-                Target::from_capture(&d.geometry()?, false)?,
-            )?;
-            if let Some(prepared) = d.prepare(&w, self.fps)? {
+            let target = Target::from_capture(&d.geometry()?, false)?;
+            if let Some(prepared) = d.prepare(&library, &target, self.fps)? {
                 charge(&mut budget, prepared.bytes())?;
             }
         }
