@@ -118,7 +118,10 @@ impl Managed {
         }
         let mut next = Entries::new();
         let mut remaining = devices::BUDGET;
-        let mut clocks = BTreeMap::<String, Arc<Timeline>>::new();
+        // Only changed groups need a new shared clock. Decide for all
+        // members before opening workspaces or running any effect VMs.
+        let mut clocks = BTreeMap::<&str, Arc<Timeline>>::new();
+        let mut planned = Vec::new();
         let mut rehearsed = BTreeSet::new();
         let lookup = |uid: &str| registry.devices.values().find(|dev| dev.uid() == Some(uid));
         let missing: BTreeSet<_> = config
@@ -140,16 +143,29 @@ impl Managed {
                 rehearsed.insert(name.as_str());
                 &config.tracks[name]
             });
-            let entry = match current.get(id) {
-                Some(old)
-                    if b.sync.is_none()
-                        && old.config == device
-                        && old.output.deck.follow == b.follow()
-                        && old.output.deck.approved.keys().next() == track.map(|t| &t.revision) =>
-                {
-                    old.clone()
-                }
-                _ => {
+            let reuse = current.get(id).filter(|old| {
+                old.config == device
+                    && old.output.sync == b.sync
+                    && old.output.deck.follow == b.follow()
+                    && old
+                        .output
+                        .deck
+                        .approved
+                        .keys()
+                        .eq(track.map(|t| &t.revision))
+            });
+            if reuse.is_none()
+                && let Some(group) = &b.sync
+            {
+                clocks.entry(group).or_default();
+            }
+            planned.push((id, b, device, track, reuse));
+        }
+        for (id, b, device, track, reuse) in planned {
+            let sync = b.sync.as_deref().and_then(|g| clocks.get(g)).cloned();
+            let entry = match (reuse, sync) {
+                (Some(old), None) => old.clone(),
+                (_, sync) => {
                     let geometry = device.geometry()?;
                     let target = Target::from_capture(&geometry, false)?;
                     let library = Workspace::open(&svc.state.join("library"), target)?;
@@ -157,10 +173,6 @@ impl Managed {
                         .map(|t| t.prepare(&library.target, svc.fps, config.root.server.prefetch))
                         .transpose()
                         .with_context(|| format!("devices.{id}"))?;
-                    let sync = b
-                        .sync
-                        .as_ref()
-                        .map(|g| clocks.entry(g.clone()).or_default().clone());
                     let deck = Deck {
                         follow: b.follow(),
                         library,
@@ -174,31 +186,6 @@ impl Managed {
             };
             devices::charge(&mut remaining, entry.bytes())?;
             next.insert(id.clone(), entry);
-        }
-        // A member's clock and its output must be reused or replaced together.
-        for group in clocks.keys() {
-            let members: Vec<_> = next
-                .iter()
-                .filter(|(_, e)| e.output.sync.as_ref() == Some(group))
-                .map(|(k, _)| k.clone())
-                .collect();
-            if members.iter().all(|id| {
-                current.get(id).is_some_and(|old| {
-                    let a = &next[id];
-                    old.config == a.config
-                        && old.output.deck.follow == a.output.deck.follow
-                        && old
-                            .output
-                            .deck
-                            .approved
-                            .keys()
-                            .eq(a.output.deck.approved.keys())
-                })
-            }) {
-                for id in members {
-                    next.insert(id.clone(), current[&id].clone());
-                }
-            }
         }
         config.smoke_test_unassigned(&rehearsed)?;
         Ok(next)
@@ -380,5 +367,70 @@ fn prefetch_changes_require_restart_but_equivalent_durations_do_not() -> Result<
     write("75ms")?;
     assert!(files.policy(&Tree::read(&path)?).is_err());
     assert_eq!(files.status()["restart_required"], true);
+    Ok(())
+}
+
+#[test]
+fn sync_group_reuses_every_member_before_preparation_or_replaces_all() -> Result<()> {
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut svc = Service::open(crate::tests::settings(dir), Arc::default())?;
+    let managed = Managed::new(Default::default());
+    let path = dir.join("meowlights.yaml");
+    fs::create_dir(dir.join("effects"))?;
+    fs::create_dir(dir.join("playlists"))?;
+    fs::write(
+        dir.join("effects/red.lua"),
+        "return function() return 1,0,0,0 end",
+    )?;
+    for name in ["one", "two"] {
+        fs::write(
+            dir.join(format!("playlists/{name}.yaml")),
+            "version: 1\nscenes:\n  - effect: red\n    duration: 1s\n",
+        )?;
+    }
+    let device = |uid| {
+        json!({
+            "name":uid, "pin":{"uid":uid},
+            "layout":{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1}]}
+        })
+    };
+    let registry =
+        serde_json::from_value(json!({"version":1,"devices":{"a":device("a"),"b":device("b")}}))?;
+    let build = |svc: &Service, port| -> Result<Entries> {
+        fs::write(
+            &path,
+            format!(
+                "version: 1
+server: {{fps: 12}}
+devices:
+  a: {{uid: a, playlist: one, sync: pair, xled: {{listen: '127.0.0.1:{port}'}}}}
+  b: {{uid: b, playlist: two, sync: pair}}
+"
+            ),
+        )?;
+        let config = Installation::compile(&Tree::read(&path)?)?;
+        managed.build_files(svc, &config, &registry)
+    };
+    let original = build(&svc, 7501)?;
+    *managed.running.write().unwrap() = original.clone();
+    // Any new preparation would fail opening a workspace below a regular file.
+    svc.state = path.clone();
+    let reused = build(&svc, 7502)?;
+    svc.state = dir.to_owned();
+    fs::write(
+        dir.join("playlists/one.yaml"),
+        "version: 1\nscenes:\n  - effect: red\n    seed: 7\n    duration: 1s\n",
+    )?;
+    let replaced = build(&svc, 7502)?;
+    for id in ["a", "b"] {
+        assert!(Arc::ptr_eq(&original[id].output, &reused[id].output));
+        assert!(!Arc::ptr_eq(&original[id].output, &replaced[id].output));
+    }
+    assert!(Arc::ptr_eq(
+        replaced["a"].output.deck.sync.as_ref().unwrap(),
+        replaced["b"].output.deck.sync.as_ref().unwrap()
+    ));
     Ok(())
 }
