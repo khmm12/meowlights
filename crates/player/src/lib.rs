@@ -10,7 +10,7 @@ mod transition;
 #[cfg(test)]
 mod transition_tests;
 use anyhow::{Context, Result, ensure};
-pub use cursor::Cursor;
+pub use cursor::{Cursor, StreamingCursor};
 use meowlights_core::{Layout, Renderer};
 pub use playback::{FrozenCycle, Stats, play, play_frozen, play_frozen_observed};
 pub use playback::{play_clock, slot_at};

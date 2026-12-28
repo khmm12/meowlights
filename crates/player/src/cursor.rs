@@ -171,3 +171,81 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 }
+
+/// Live playback can skip broken scenes. Offline rendering and smoke tests
+/// use the strict cursor and still fail on the first error.
+pub struct StreamingCursor<'a> {
+    cursor: Cursor<'a>,
+    failed: Vec<bool>,
+    fallback: Option<(u64, u64)>,
+    cut_until: u64,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn streaming(self) -> StreamingCursor<'a> {
+        StreamingCursor {
+            failed: vec![false; self.snapshot.scene_count()],
+            cursor: self,
+            fallback: None,
+            cut_until: 0,
+        }
+    }
+}
+
+impl StreamingCursor<'_> {
+    /// Render increasing absolute slots. Report each failed render before
+    /// attempting recovery; the caller can abort recovery by returning an error.
+    pub fn render_into(
+        &mut self,
+        slot: u64,
+        dst: &mut [u8],
+        mut on_error: impl FnMut(u64, &anyhow::Error) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            dst.len() == self.cursor.map.leds() * 4,
+            "wrong wire frame length"
+        );
+        let source = self.cursor.snapshot;
+        let fps = self.cursor.fps;
+        let mut pos = source.position(slot, fps);
+        let boundary = slot.saturating_add(pos.remaining);
+        if self.fallback.is_some_and(|(until, _)| slot >= until) {
+            self.cut_until = boundary;
+            self.fallback = None;
+        }
+        let mut sample = slot;
+        // Visit each scene at most once, even when every scene fails.
+        for _ in 0..self.failed.len() {
+            if !self.failed[pos.scene] {
+                let cut = sample != slot || slot < self.cut_until;
+                let Err(error) = self.cursor.render(sample, dst, cut) else {
+                    return Ok(());
+                };
+                on_error(sample, &error)?;
+                // A failed outgoing tail or shader can leave a healthy incoming scene.
+                if !cut
+                    && self.cursor.in_transition(sample)
+                    && self.cursor.render_cut_into(sample, dst).is_ok()
+                {
+                    self.cut_until = boundary;
+                    return Ok(());
+                }
+                self.failed[pos.scene] = true;
+            }
+            // Borrow the next healthy scene only until the original boundary.
+            // Never move the shared playback clock.
+            let (_, since) = *self.fallback.get_or_insert((boundary, slot));
+            let end = sample
+                .checked_add(pos.remaining)
+                .context("scene slot overflow")?;
+            pos = source.position(end, fps);
+            let offset = slot
+                .checked_sub(since)
+                .context("out-of-order streaming slot")?
+                % pos.remaining;
+            sample = end.checked_add(offset).context("scene slot overflow")?;
+            pos.remaining -= offset;
+        }
+        anyhow::bail!("no playable scenes remain")
+    }
+}

@@ -170,6 +170,18 @@ fn failed_tail_can_be_cut_for_the_whole_dwell() {
     assert_eq!(frame[1], 101);
     cursor.render_into(8, &mut frame).unwrap();
     assert!(cursor.render_into(12, &mut frame).is_err());
+
+    let mut live = s.cursor(&map, 4).unwrap().streaming();
+    let mut errors = vec![];
+    for (slot, red) in [(4, 101), (5, 103), (7, 101), (8, 20), (12, 101)] {
+        live.render_into(slot, &mut frame, |sample, _| {
+            errors.push(sample);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frame[1], red);
+    }
+    assert_eq!(errors, [4, 12]);
 }
 
 #[test]
@@ -248,4 +260,64 @@ fn shader_state_advances_only_on_consecutive_interior_frames() {
     cursor.render_into(7, &mut frame).unwrap();
     assert_eq!(frame[1], 1);
     assert_eq!(c.frame(7)[1], 5);
+}
+
+#[test]
+fn live_recovery_skips_two_scenes_across_wrap_without_shifting_the_clock() {
+    let m = map();
+    let s = snapshot(
+        json!({"scenes":[
+            {"file":"good.lua","seconds":1},
+            {"file":"bad.lua","seconds":2},
+            {"file":"bad.lua","seconds":1}
+        ]}),
+        &[
+            (
+                "good.lua",
+                b"return function(x,y,z,u,t) return 20+t*4,0,0,0 end",
+            ),
+            ("bad.lua", b"return function() return nil end"),
+        ],
+    );
+    let mut live = s.cursor(&m, 4).unwrap().streaming();
+    let mut frame = [0; 12];
+    let mut errors = vec![];
+    for (slot, red) in [
+        (0, 20),
+        (5, 20),
+        (6, 21),
+        (10, 21),
+        (12, 20),
+        (15, 23),
+        (16, 20),
+        (20, 20),
+        (37, 20),
+    ] {
+        live.render_into(slot, &mut frame, |sample, _| {
+            errors.push(sample);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frame[1], red, "slot {slot}");
+    }
+    assert_eq!(errors, [5, 12]);
+}
+
+#[test]
+fn live_recovery_stops_when_all_scenes_fail() {
+    let m = map();
+    let s = snapshot(
+        json!({"scenes":[{"file":"bad.lua","seconds":1},{"file":"bad.lua","seconds":1}]}),
+        &[("bad.lua", b"return function() return nil end")],
+    );
+    let mut live = s.cursor(&m, 4).unwrap().streaming();
+    let mut errors = vec![];
+    for slot in [0, 1] {
+        let result = live.render_into(slot, &mut [0; 12], |sample, _| {
+            errors.push(sample);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "no playable scenes remain");
+    }
+    assert_eq!(errors, [0, 4]);
 }

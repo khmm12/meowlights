@@ -88,18 +88,14 @@ impl Writer {
         let source = &program.snapshot;
         let fps = program.fps;
         let mut cursor = match source.cursor(map, fps) {
-            Ok(c) => c,
+            Ok(c) => c.streaming(),
             Err(e) => {
                 totals.render_errors.fetch_add(1, Relaxed);
                 eprintln!("renderer initialization failed: {e:#}");
                 return;
             }
         };
-        let cycle = program.frames as u64;
-        let mut failed = Vec::with_capacity(source.scene_count());
         let mut slot = 0;
-        let mut fallback = None;
-        let mut cut_until = 0;
         // The reader owns cancellation. Keep producing until it drops, so
         // a closed queue while sampling always indicates a renderer failure.
         while !self.ready.is_abandoned() {
@@ -113,51 +109,16 @@ impl Writer {
             };
             slot = slot.max(requested.load(Relaxed));
             let start = Instant::now();
-            // A broken scene borrows the next healthy scene until the original
-            // boundary. Don't shift the clock of the rest of a synchronized show.
-            let boundary = source.next_scene_slot(slot, fps);
-            if fallback.is_some_and(|(until, _)| slot >= until) {
-                cut_until = boundary;
-                fallback = None;
-            }
-            let mut sample = slot;
-            loop {
-                if self.ready.is_abandoned() {
-                    return;
-                }
-                let end = source.next_scene_slot(sample, fps);
-                if failed.contains(&(end % cycle)) {
-                    let (_, since) = *fallback.get_or_insert((boundary, slot));
-                    let next_end = source.next_scene_slot(end, fps);
-                    sample = end + (slot - since) % (next_end - end);
-                    continue;
-                }
-                let cut = sample != slot || slot < cut_until;
-                let result = if cut {
-                    cursor.render_cut_into(sample, &mut pixels)
-                } else {
-                    cursor.render_into(sample, &mut pixels)
-                };
-                match result {
-                    Ok(()) => break,
-                    Err(e) => {
-                        totals.render_errors.fetch_add(1, Relaxed);
-                        eprintln!("scene render failed at slot {sample}: {e:#}");
-                        // A broken shader or outgoing tail need not silence
-                        // a healthy incoming scene. Retry this slot once.
-                        if !cut
-                            && cursor.in_transition(sample)
-                            && cursor.render_cut_into(sample, &mut pixels).is_ok()
-                        {
-                            cut_until = boundary;
-                            break;
-                        }
-                        failed.push(end % cycle);
-                        if failed.len() == source.scene_count() {
-                            return;
-                        }
-                    }
-                }
+            if cursor
+                .render_into(slot, &mut pixels, |sample, error| {
+                    totals.render_errors.fetch_add(1, Relaxed);
+                    eprintln!("scene render failed at slot {sample}: {error:#}");
+                    ensure!(!self.ready.is_abandoned(), "playback stopped");
+                    Ok(())
+                })
+                .is_err()
+            {
+                return;
             }
             totals
                 .render_ns
