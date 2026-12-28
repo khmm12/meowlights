@@ -149,7 +149,7 @@ The first two commands below work with any role. The last two require an **opera
 The server image includes Winter, not FFmpeg or a compiler. On Linux, run as a non-root user. This example uses host networking to avoid port publishing and binds **only 127.0.0.1:7491**. Do not forward it. For subsequent starts skip `init`. For offline use download `meowlights-<version>-docker-linux.tar` from the release. Load this dual-platform OCI archive with `docker load -i FILE` using Docker’s containerd image store.
 
 ```sh
-image=ghcr.io/khmm12/meowlights:0.13.0
+image=ghcr.io/khmm12/meowlights:0.14.0
 mkdir -m 700 lights-data
 run_lights() {
   docker run --rm --network host --read-only --cap-drop ALL \
