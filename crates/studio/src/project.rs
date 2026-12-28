@@ -192,6 +192,18 @@ impl Drop for WriterGuard {
         let _ = self.0.unlock();
     }
 }
+fn valid_revision(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn revision_id(name: &str) -> Option<&str> {
+    name.strip_suffix(".meow.json")
+        .filter(|id| valid_revision(id))
+}
+
 impl Workspace {
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
@@ -218,14 +230,7 @@ impl Workspace {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
-                && let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".meow.json"))
-                && id.len() == 64
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                && let Some(id) = entry.file_name().to_str().and_then(revision_id)
             {
                 ids.push(id.to_owned());
             }
@@ -234,13 +239,7 @@ impl Workspace {
         Ok(ids)
     }
     pub fn load(&self, id: &str) -> Result<Project> {
-        ensure!(
-            id.len() == 64
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-            "expected lowercase revision digest"
-        );
+        ensure!(valid_revision(id), "expected lowercase revision digest");
         let path = self.path(id);
         ensure!(
             fs::symlink_metadata(&path)?.is_file(),
@@ -268,14 +267,21 @@ impl Workspace {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.ends_with(".meow.json") && entry.file_type()?.is_file() {
+            if revision_id(name).is_some() && entry.file_type()?.is_file() {
                 bytes = bytes.saturating_add(entry.metadata()?.len());
             } else if name.starts_with("preview-") && entry.file_type()?.is_dir() {
+                let mut managed = false;
                 for file in fs::read_dir(entry.path())? {
                     let file = file?;
-                    if file.file_type()?.is_file() {
+                    if matches!(file.file_name().to_str(), Some("sheet.jpg" | "preview.mp4"))
+                        && file.file_type()?.is_file()
+                    {
                         bytes = bytes.saturating_add(file.metadata()?.len());
+                        managed = true;
                     }
+                }
+                if !managed {
+                    continue;
                 }
             } else {
                 continue;
@@ -336,6 +342,37 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_counts_managed_entries_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let workspace = Workspace::open(root)?;
+        let project = Project::parse(include_bytes!("../../../examples/winter.meow.json"))?;
+        fs::write(root.join("draft.meow.json"), b"draft")?;
+        fs::create_dir(root.join("preview-notes"))?;
+        fs::write(root.join("preview-notes/notes"), b"notes")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.join("draft.meow.json"),
+            workspace.path(&"a".repeat(64)),
+        )?;
+        workspace.check_capacity(512 << 20, 1024)?;
+        let revision = workspace.store(&project)?;
+        assert_eq!(
+            workspace.revisions()?,
+            [revision["revision"].as_str().unwrap()]
+        );
+        let preview = root.join("preview-abc123");
+        fs::create_dir(&preview)?;
+        fs::write(preview.join("sheet.jpg"), b"x")?;
+        let available = (512 << 20) - project.canonical()?.len() as u64 - 1;
+        workspace.check_capacity(available, 1022)?;
+        assert!(workspace.check_capacity(available + 1, 0).is_err());
+        assert!(workspace.check_capacity(0, 1023).is_err());
+        assert_eq!(workspace.store(&project)?, revision);
+        Ok(())
+    }
+
     #[test]
     fn reject_ambiguous_or_unportable_assets() {
         for raw in [
