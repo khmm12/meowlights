@@ -5,7 +5,7 @@ use meowlights_protocol::{
     ConfigCommand, Credential, DeviceCommand, Endpoint, Play, Pull, Role, Stop, valid_digest,
     valid_target,
 };
-use meowlights_studio::{Project, Target, bounded, digest, save};
+use meowlights_studio::{Project, Target, bounded, digest, parent};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, path::Path, time::Duration};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
@@ -242,16 +242,35 @@ impl Client {
     }
 }
 pub fn pair(invite: &Path, profile: &Path) -> Result<Value> {
-    ensure!(!profile.try_exists()?, "profile already exists");
+    match profile.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => anyhow::bail!("profile already exists"),
+    }
     let mut client = Client::open(invite)?;
+    // Establish a private, writable destination before consuming the invite.
+    // Publication must still reject a competing writer after the exchange.
+    let mut file = tempfile::NamedTempFile::new_in(parent(profile))
+        .context("cannot prepare profile destination")?;
     let reply = client.request("pair", json!({}))?;
-    client.credential.token = reply["token"]
-        .as_str()
-        .context("missing credential")?
-        .into();
-    let status = client.status(None)?;
-    save(profile, &serde_json::to_vec(&client.credential)?)?;
-    Ok(json!({"ok":true,"role":status["role"],"id":client.credential.id}))
+    let save_profile = || -> Result<Role> {
+        let role = serde_json::from_value(reply["role"].clone())
+            .map_err(|_| anyhow::anyhow!("invalid role"))?;
+        client.credential.token = reply["token"]
+            .as_str()
+            .filter(|s| valid_digest(s))
+            .context("invalid credential")?
+            .into();
+        serde_json::to_writer(&mut file, &client.credential)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(profile)?;
+        Ok(role)
+    };
+    let role = save_profile().with_context(|| format!(
+        "pairing succeeded but profile was not saved; revoke grant {} and issue a new invitation",
+        client.credential.id
+    ))?;
+    Ok(json!({"ok":true,"role":role,"id":client.credential.id}))
 }
 
 #[cfg(test)]

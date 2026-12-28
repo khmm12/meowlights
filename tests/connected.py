@@ -136,6 +136,11 @@ def run(root):
             (root / "wrong").write_text(json.dumps(wrong))
             cli("pair", root / "wrong", "--profile", root / "wrong-profile", bad=True)
 
+            # A local path error must not consume the one-time invitation.
+            cli("pair", invite, "--profile", root / "absent" / "profile", bad=True)
+            cli("pair", invite, "--profile", invite, bad=True)
+            assert not (state / "grants" / wrong["id"]).exists()
+
             def race(i):
                 return sp.run(
                     [exe, "--json", "pair", invite, "--profile", root / f"pair{i}"],
@@ -158,7 +163,8 @@ def run(root):
             for role in ["reader", "author", "operator"]:
                 invite = root / (role + ".invite")
                 ids[role] = admin("invite", "--role", role, "--out", invite)["id"]
-                cli("pair", invite, "--profile", root / role)
+                paired = cli("pair", invite, "--profile", root / role)
+                assert paired["role"] == role and paired["id"] == ids[role]
                 cli("pair", invite, "--profile", root / "reused", bad=True)
                 assert remote(role, "status")["role"] == role
                 if os.name == "posix":
