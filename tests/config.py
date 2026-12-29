@@ -16,6 +16,7 @@ from pathlib import Path
 from discovery import broadcast
 from follow import CLI, LOOPBACK, controller, observe, put, wait_for
 from player import layout
+from rig import request
 
 FPS = 16
 WINTER = """version: 1
@@ -526,6 +527,100 @@ def reloads(cli, path, s, config, assign):
     print("PASS lossless assignment, active session preserved, idle swap and stale instance")
 
 
+def effect_list(cli, path):
+    path.write_text(
+        path.read_text()
+        .replace("follow_playlist: false", "follow_rt: true")
+        .replace("read_only: false", "read_only: true")
+    )
+    # Fixed blue base; red and green are visible only with non-default seeds.
+    (path.parent / "playlists/winter.yaml").write_text(
+        "version: 1\nscenes:\n  - {effect: red, duration: 1s}\n  - {effect: green, duration: 1s}\n"
+    )
+    (path.parent / "effects/red.lua").write_text(
+        "return function(x,y,z,u,t,seed) if seed==13 and t>0.5 then error('late') end "
+        "if seed==42 then return 90,0,0,0 end return 0,0,90,0 end"
+    )
+    (path.parent / "effects/green.lua").write_text(
+        "return function(x,y,z,u,t,seed) if seed==7 then return 0,90,0,0 end return 0,0,90,0 end"
+    )
+    opts = ("--config", path)
+    cli.admin("init", *opts, "--tls")
+    action = "targets/fir/play_effects"
+    with controller(cli.root, "success") as (s, pin):
+        with broadcast(pin) as fixture:
+            cli.run("device", "add", "fixture", "--id", "fir", "--state", cli.state, *fixture)
+        s.mode = "rt"
+        with cli.server(*opts):
+
+            def status():
+                return cli.remote("--target", "fir", "status")
+
+            wait_for("base show", lambda: len(s.frames) >= 3)
+            before = status()
+            assert before["playable_effects"] == ["green", "red"]
+            pinning = {k: before[k] for k in ("instance", "session")}
+            red = dict(effect="red", seconds=1, seed=42)
+            green = dict(effect="green", seconds=1, seed=7)
+            body = dict(**pinning, effects=[red, green])
+            for role in ("author", "reader"):
+                request(pair(cli, role), action, expected=(403,), **body)
+            for k in pinning:
+                request(cli.profile, action, expected=(409,), **(body | {k: "stale"}))
+            for cues in (
+                [],
+                [red] * 17,
+                [red, dict(red, seconds=120)],
+                [dict(red, seconds=0)],
+                [red, dict(red, effect="blue")],
+                [dict(red, effect="../red")],
+                [red, dict(red, seed=13)],
+            ):
+                request(cli.profile, action, expected=(409,), **pinning, effects=cues)
+            for invalid in (
+                dict(red, extra=True),
+                dict(red, seed=-1),
+                dict(red, seconds=1.5),
+            ):
+                request(cli.profile, action, expected=(400,), **pinning, effects=[invalid])
+            assert all(frame[:4] == bytes([0, 0, 0, 90]) for _, frame in s.frames)
+            started = len(s.frames)
+            reply = json.loads(request(cli.profile, action, **body))
+            assert reply["effects"] == [red, green] and reply["seconds"] == 2
+            request(cli.profile, action, expected=(409,), **body)
+            wait_for("base resumed", lambda: not status()["effects_busy"])
+            wait_for("blue again", lambda: s.frames[-1][1][3] == 90)
+            colors = [frame[:4].index(90) for _, frame in s.frames[started:]]
+            assert colors.count(1) >= FPS // 2 and colors.count(2) >= FPS // 2, colors
+            middle = colors[colors.index(1) :]
+            assert middle == sorted(middle) and middle[-1] == 3, colors
+            assert status()["session"] == before["session"] and s.writes == ["led/rt/frame"]
+            # Revoking a different operator cancels just the temporary list.
+            other = cli.root / "guest.json"
+            invite = cli.root / "guest.invite"
+            cli.admin("invite", "--role", "operator", "-o", invite)
+            cli.run("pair", invite, "--profile", other)
+            cues = [dict(red, seconds=10), dict(effect="red", seconds=1)]
+            reply = json.loads(request(other, action, **pinning, effects=cues))
+            assert 0 <= reply["effects"][1]["seed"] <= 0xFFFFFFFF
+            wait_for("guest preview", lambda: s.frames[-1][1][1] == 90)
+            cli.admin("revoke", json.loads(other.read_bytes())["id"])
+            wait_for("guest preview revoked", lambda: not status()["effects_busy"], timeout=4)
+            assert status()["session"] == before["session"]
+            request(cli.profile, action, **body)
+            observe(s, "off")
+            wait_for("idle", lambda: status()["state"] == "idle")
+            request(cli.profile, action, expected=(409,), **body)
+            observe(s, "rt")
+            wait_for("replacement session", lambda: status()["state"] == "playing")
+            assert status()["session"] != before["session"] and not status()["effects_busy"]
+            request(cli.profile, action, expected=(409,), **body)
+            assert s.writes == ["led/rt/frame"] * 2
+    print(
+        "PASS operator cue order over UDP, atomic rejection, auto-return, revocation and RT exit"
+    )
+
+
 def follow_rt(cli, path):
     path.write_text(
         path.read_text()
@@ -721,5 +816,7 @@ if __name__ == "__main__":
     with sandbox() as (cli, path):
         local(cli, path)
         connected(cli, path)
+    with sandbox() as (cli, path):
+        effect_list(cli, path)
     with sandbox() as (cli, path):
         follow_rt(cli, path)

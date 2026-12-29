@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use meowlights_protocol::{
-    ConfigCommand, Credential, DeviceCommand, Endpoint, Management, Play, Pull, Role, Stop,
-    valid_digest, valid_target,
+    ConfigCommand, Credential, DeviceCommand, Endpoint, Management, Play, PlayEffects, Pull, Role,
+    Stop, valid_digest, valid_target,
 };
 use meowlights_studio::{Project, Target, bounded, digest, parent};
 use serde_json::{Value, json};
@@ -107,6 +107,7 @@ impl Client {
     fn post(&self, action: &str, body: &[u8]) -> Result<Vec<u8>> {
         let mut reply = self.send(action, body)?;
         let status = reply.status();
+        let audition = action.rsplit('/').next() == Some("play_effects");
         ensure!(
             status.is_success(),
             "{}",
@@ -122,15 +123,18 @@ impl Client {
                 404 if action == "config" =>
                     "configuration unavailable; check server version and --config",
                 404 if action.starts_with("targets/") => "unknown target; check status",
-                404 if matches!(action, "play" | "stop") =>
+                404 if matches!(action, "play" | "play_effects" | "stop") =>
                     "no unnamed player; use --target with an ID from status",
                 409 if action == "devices" =>
                     "device change rejected; check registered IDs, discovery results, published revision and player status",
                 409 if action == "config" =>
                     "configuration change rejected; check current revision, read-only status and server log",
+                409 if audition =>
+                    "effect audition rejected; check current player status, approved effect names and cue lengths",
                 409 => "player busy, stale session or revision not approved; check status",
                 400 if action == "config" =>
                     "invalid configuration command or YAML; check arguments and server log",
+                400 if audition => "invalid effect audition request",
                 413 => "request too large",
                 503 => "server busy; check status before retrying",
                 _ => "server rejected request; check revision, project or server log",
@@ -255,6 +259,9 @@ impl Client {
             },
         )
     }
+    pub fn play_effects(&self, target: Option<&str>, request: PlayEffects) -> Result<Value> {
+        self.request(&player_path(target, "play_effects")?, request)
+    }
     pub fn stop(&self, target: Option<&str>, session: &str) -> Result<Value> {
         self.request(
             &player_path(target, "stop")?,
@@ -338,6 +345,11 @@ mod tests {
     #[test]
     fn target_paths_use_exact_canonical_ids() {
         assert_eq!(player_path(None, "play").unwrap(), "play");
+        assert_eq!(player_path(None, "play_effects").unwrap(), "play_effects");
+        assert_eq!(
+            player_path(Some("fir_2-west"), "play_effects").unwrap(),
+            "targets/fir_2-west/play_effects"
+        );
         assert_eq!(
             player_path(Some("fir_2-west"), "status").unwrap(),
             "targets/fir_2-west/status"

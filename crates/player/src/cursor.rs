@@ -10,6 +10,7 @@ pub struct Cursor<'a> {
     snapshot: &'a Snapshot,
     map: &'a Layout,
     fps: u32,
+    root: u32,
     layout: Option<String>,
     checked_recordings: BTreeSet<&'a Path>,
     state: Option<State<'a>>,
@@ -25,18 +26,30 @@ struct State<'a> {
 
 struct Position {
     scene: usize,
+    cycle: u64,
     local: u64,
     remaining: u64,
 }
 
 impl Snapshot {
     pub fn cursor<'a>(&'a self, map: &'a Layout, fps: u32) -> Result<Cursor<'a>> {
+        self.cursor_with_seed(map, fps, 0)
+    }
+
+    /// Use the same root for all cursors sharing a playback session.
+    pub fn cursor_with_seed<'a>(
+        &'a self,
+        map: &'a Layout,
+        fps: u32,
+        root: u32,
+    ) -> Result<Cursor<'a>> {
         check_format(map, fps)?;
         ensure!(self.seconds() <= 3600, "cycle exceeds 1 hour");
         Ok(Cursor {
             snapshot: self,
             map,
             fps,
+            root,
             layout: None,
             checked_recordings: BTreeSet::new(),
             state: None,
@@ -78,13 +91,15 @@ impl Snapshot {
 
     fn position(&self, slot: u64, fps: u32) -> Position {
         let fps = u64::from(fps);
-        let phase = slot % (self.seconds() * fps);
+        let length = self.seconds() * fps;
+        let phase = slot % length;
         let seconds = phase / fps;
         let ends = &self.data.scene_ends;
         let scene = ends.partition_point(|&end| end <= seconds);
         let start = if scene == 0 { 0 } else { ends[scene - 1] };
         Position {
             scene,
+            cycle: slot / length,
             local: phase - start * fps,
             remaining: ends[scene] * fps - phase,
         }
@@ -108,7 +123,7 @@ impl<'a> Cursor<'a> {
         self.render(slot, dst, true)
     }
 
-    fn open(&mut self, i: usize) -> Result<Source<'a>> {
+    fn open(&mut self, i: usize, cycle: u64) -> Result<Source<'a>> {
         let scene = &self.snapshot.data.score.scenes[i];
         let file = scene.file.as_path();
         let source = self.snapshot.open_source(
@@ -116,6 +131,8 @@ impl<'a> Cursor<'a> {
             i,
             &mut self.layout,
             self.checked_recordings.contains(file),
+            self.root,
+            cycle,
         )?;
         if scene.fps.is_some() {
             self.checked_recordings.insert(file);
@@ -125,7 +142,12 @@ impl<'a> Cursor<'a> {
 
     fn render(&mut self, slot: u64, dst: &mut [u8], cut: bool) -> Result<()> {
         ensure!(dst.len() == self.map.leds() * 4, "wrong wire frame length");
-        let Position { scene, local, .. } = self.snapshot.position(slot, self.fps);
+        let Position {
+            scene,
+            cycle,
+            local,
+            ..
+        } = self.snapshot.position(slot, self.fps);
         let start = slot - local;
         let previous = self.state.take();
         let cut = cut || previous.as_ref().is_some_and(|s| s.start == start && s.cut);
@@ -133,16 +155,15 @@ impl<'a> Cursor<'a> {
             Some(s) if s.start == start => (s.incoming, s.fade, None),
             Some(s) => {
                 drop(s.fade);
-                (self.open(scene)?, None, Some(s.incoming))
+                (self.open(scene, cycle)?, None, Some(s.incoming))
             }
-            None => (self.open(scene)?, None, None),
+            None => (self.open(scene, cycle)?, None, None),
         };
 
         let ns = frame_ns(local, self.fps);
-        let seed = self.snapshot.data.score.scenes[scene].seed;
         dst.copy_from_slice(
             incoming
-                .sample(ns, seed)
+                .sample(ns)
                 .with_context(|| format!("scenes[{scene}] frame {local}"))?,
         );
         if !cut && ns < self.snapshot.fade_ns(scene) {
@@ -151,7 +172,12 @@ impl<'a> Cursor<'a> {
                 None => {
                     let outgoing = match old {
                         Some(source) => source,
-                        None => self.open(self.snapshot.previous_scene(scene))?,
+                        None => {
+                            // A seek into a wrap must reconstruct the previous dwell.
+                            // At startup use cycle zero, as in the offline render.
+                            let previous = cycle.saturating_sub(u64::from(scene == 0));
+                            self.open(self.snapshot.previous_scene(scene), previous)?
+                        }
                     };
                     self.snapshot.open_fade(self.map, scene, outgoing)?
                 }
@@ -176,7 +202,8 @@ impl<'a> Cursor<'a> {
 /// use the strict cursor and still fail on the first error.
 pub struct StreamingCursor<'a> {
     cursor: Cursor<'a>,
-    failed: Vec<bool>,
+    // Suppress a broken source only while its seed scope remains the same.
+    failed: Vec<Option<u64>>,
     fallback: Option<(u64, u64)>,
     cut_until: u64,
 }
@@ -184,7 +211,7 @@ pub struct StreamingCursor<'a> {
 impl<'a> Cursor<'a> {
     pub fn streaming(self) -> StreamingCursor<'a> {
         StreamingCursor {
-            failed: vec![false; self.snapshot.scene_count()],
+            failed: vec![None; self.snapshot.scene_count()],
             cursor: self,
             fallback: None,
             cut_until: 0,
@@ -216,7 +243,11 @@ impl StreamingCursor<'_> {
         let mut sample = slot;
         // Visit each scene at most once, even when every scene fails.
         for _ in 0..self.failed.len() {
-            if !self.failed[pos.scene] {
+            let scope = match source.data.score.scenes[pos.scene].seed {
+                super::Seed::Iteration => pos.cycle,
+                _ => 0,
+            };
+            if self.failed[pos.scene] != Some(scope) {
                 let cut = sample != slot || slot < self.cut_until;
                 let Err(error) = self.cursor.render(sample, dst, cut) else {
                     return Ok(());
@@ -230,7 +261,7 @@ impl StreamingCursor<'_> {
                     self.cut_until = boundary;
                     return Ok(());
                 }
-                self.failed[pos.scene] = true;
+                self.failed[pos.scene] = Some(scope);
             }
             // Borrow the next healthy scene only until the original boundary.
             // Never move the shared playback clock.

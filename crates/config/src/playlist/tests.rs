@@ -165,6 +165,21 @@ fn resolve_only_safe_exact_keys_and_reject_ambiguity() {
 }
 
 #[test]
+fn dynamic_seeds_round_trip_only_on_effects() {
+    for seed in ["session", "iteration"] {
+        let yaml = format!("version: 1\nscenes: [{{effect: a, duration: 1s, seed: {seed}}}]");
+        assert_eq!(compiled(&yaml)["playlist"]["scenes"][0]["seed"], seed);
+        reject(&yaml.replace("effect: a", "recording: a, fps: 30"), "seed");
+    }
+    for seed in ["'7'", "null", "true", "1.5", "random", "{session: null}"] {
+        reject(
+            &format!("version: 1\nscenes: [{{effect: a, duration: 1s, seed: {seed}}}]"),
+            "seed",
+        );
+    }
+}
+
+#[test]
 fn strict_schema_and_transition_validation() {
     for (yaml, expected) in [
         ("version: 2\nscenes: []", "version"),

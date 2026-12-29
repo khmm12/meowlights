@@ -34,6 +34,14 @@ async def exercise(cli):
             "assign_playlist",
             "get_config",
         }.isdisjoint(tools)
+        audition_schema = tools["play_effects"].input_schema
+        assert set(audition_schema["properties"]) == {
+            "target",
+            "instance",
+            "session",
+            "effects",
+        }
+        assert set(audition_schema["required"]) == {"instance", "session", "effects"}
 
         async def call(tool, bad=False, **args):
             result = await client.call_tool(tool, args)
@@ -141,10 +149,47 @@ async def exercise(cli):
             await asyncio.sleep(0.05)
         else:
             raise AssertionError("no MCP playback progress")
+
+        effects = [
+            {"effect": "wave", "seconds": 1, "seed": 0},
+            {"effect": "wave", "seconds": 1},
+        ]
+        audition = dict(instance=wall["instance"], session=session, effects=effects)
+        await needs_target("play_effects", **audition)
+        wrong_instance = dict(audition, instance=fir["instance"])
+        await call("play_effects", target="fir", bad=True, **wrong_instance)
+        await call("play_effects", target="wall-2", bad=True, **wrong_instance)
+        await call(
+            "play_effects",
+            target="wall-2",
+            bad=True,
+            **dict(audition, effects=[{"effect": "wave.lua", "seconds": 1}]),
+        )
+        played = await call("play_effects", target="wall-2", **audition)
+        assert (
+            played["ok"] is True and played["session"] == session and played["seconds"] == 2
+        )
+        explicit, generated = played["effects"]
+        assert explicit == effects[0]
+        seed = generated["seed"]
+        assert type(seed) is int and 0 <= seed <= 0xFFFFFFFF
+        assert generated == {**effects[1], "seed": seed}
+
+        current = await call("player_status", target="wall-2")
+        for _ in range(60):
+            after = await call("player_status", target="wall-2")
+            assert after["session"] == session and after["state"] == "playing"
+            if after["frames"] > current["frames"]:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("MCP audition interrupted playback progress")
         assert (await call("player_status", target="fir"))["state"] == "idle"
         await call("stop_player", target="wall-2", session=session)
         assert all(s["state"] == "idle" for s in (await call("player_status"))["targets"])
-    print("PASS MCP: two maps in one process, shared drafts, targeted previews and controls")
+    print(
+        "PASS MCP: two maps in one process, shared drafts, targeted previews, controls and auditions"
+    )
 
 
 if __name__ == "__main__":

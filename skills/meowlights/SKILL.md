@@ -22,6 +22,8 @@ Use only a preconfigured project-scoped profile. Do not read credentials or chan
 
 Playback is a separate operator task, not part of authoring. Only on explicit request check `player_status` for target, `live`, idle state, instance and approved revision. Match the reviewed source revision, map and fps to the approval. Streaming approvals are spot checks, not complete renders, and have no `wire_sha256`; compare frame hashes only between matching offline renders. If `following` is true, the server owns automatic playback; do not request a start. Otherwise use `play_project` with that instance and revision; verify matching session, `playing` and increasing frames. Never blindly retry. On an explicit stop request use `stop_player` with the current session ID and verify `idle`. Report `failed` rather than claiming restoration. Disconnecting does not stop playback.
 
+For an explicitly requested one-off list on an already **playing** output, use operator `play_effects` only if available. Pass its current `instance`, `session`, named `target` where applicable, and `effects` such as `[{"effect":"snow","seconds":12}]` from `playable_effects`. Omit seed for variation; retain returned seeds for replay. Check `effects_busy` clears in the same session. Never use stop to cancel just a list; that ends the whole show.
+
 ## Design
 Identify a dominant movement, a palette and the loop time. Start mid-motion. Choose broad spatial gestures on sparse trees. On curtains preserve negative space; avoid whole-installation flashes. Use only a user-provided layout `--map PATH`. Otherwise omit the flag and label the result as a simulated spruce. `inspect --map PATH` only reads a file. Real mapping is normalized, not physical scale.
 

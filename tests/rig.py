@@ -9,6 +9,7 @@ import ssl
 import sys
 import tempfile
 from contextlib import closing
+from itertools import groupby
 from pathlib import Path
 
 from follow import CLI, LOOPBACK, controller, observe, put, quiet, wait_for
@@ -342,6 +343,47 @@ def synced(cli):
     print("PASS synchronized HTTP/UDP late join, independent override and epoch reset")
 
 
+def variations(cli):
+    root = cli.root
+    cli.init()
+    capture = put(root / "map.json", layout)
+    # Encode the entire u32, not just a color that can collide between laps.
+    (root / "seed.lua").write_text(
+        "return function(x,y,z,u,t,n) return n%256, math.floor(n/256)%256, "
+        "math.floor(n/65536)%256, math.floor(n/16777216)%256 end"
+    )
+    score = put(
+        root / "variations.json",
+        {
+            "scenes": [
+                {"file": "seed.lua", "seconds": 1, "seed": "iteration"},
+                {"file": "seed.lua", "seconds": 1, "seed": "session"},
+            ]
+        },
+    )
+    with controller(root, "rig") as (s, pin):
+        with cli.server(
+            "--allow-show", score, "--map", capture, "--device", pin, "--fps", str(FPS)
+        ):
+            o = cli.remote("status")
+            args = ("play", o["approved"][0]["revision"], "--instance", o["instance"])
+            session = cli.remote(*args)["session"]
+            wait_for("two seed laps", lambda: len(s.frames) >= 4 * FPS)
+            # Count contiguous runs on the wire, tolerating dropped slots.
+            runs = [key for key, _ in groupby(frame[:4] for _, frame in s.frames)]
+            assert len(runs) >= 4 and runs[0] != runs[2] and runs[1] == runs[3], runs
+            cli.remote("stop", session)
+            roots = {runs[0]}
+            for _ in range(2):
+                index = len(s.frames)
+                session = cli.remote(*args)["session"]
+                wait_for("fresh playback", lambda index=index: len(s.frames) > index + 2)
+                roots.add(s.frames[-1][1][:4])
+                cli.remote("stop", session)
+            assert len(roots) > 1
+    print("PASS iteration varies per lap, session stays stable and playback renews seeds")
+
+
 def legacy(cli):
     cli.init()
     with cli.server():
@@ -473,7 +515,7 @@ if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HOME"] = os.environ["USERPROFILE"] = tmp
-        for check in (independent, synced, legacy, streaming):
+        for check in (independent, synced, variations, legacy, streaming):
             directory = Path(tmp) / check.__name__
             directory.mkdir()
             os.environ["MEOWLIGHTS_DATA_DIR"] = str(directory / "data")

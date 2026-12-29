@@ -3,7 +3,7 @@ mod project;
 pub mod video;
 use anyhow::{Context, Result, ensure};
 use meowlights_core::{Layout, Renderer, Timeline};
-pub use meowlights_player::{Score, Snapshot, layout_fingerprint};
+pub use meowlights_player::{Score, Seed, Snapshot, layout_fingerprint};
 pub use project::{Project, Workspace};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

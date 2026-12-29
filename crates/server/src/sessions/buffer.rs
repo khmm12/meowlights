@@ -37,6 +37,7 @@ pub(super) fn with_buffer(
     program: &Prepared,
     map: &Layout,
     totals: &Counters,
+    seed: u32,
     run: impl FnOnce(Reader<'_>) -> Result<()>,
 ) -> Result<()> {
     let capacity = program.prefetch_frames;
@@ -55,7 +56,9 @@ pub(super) fn with_buffer(
     thread::scope(|scope| {
         let worker = thread::Builder::new()
             .name("meowlights-render".into())
-            .spawn_scoped(scope, || writer.produce(program, map, totals, &requested))?;
+            .spawn_scoped(scope, || {
+                writer.produce(program, map, totals, &requested, seed)
+            })?;
         let reader = Reader {
             ready,
             free,
@@ -84,10 +87,11 @@ impl Writer {
         map: &Layout,
         totals: &Counters,
         requested: &AtomicU64,
+        seed: u32,
     ) {
         let source = &program.snapshot;
         let fps = program.fps;
-        let mut cursor = match source.cursor(map, fps) {
+        let mut cursor = match source.cursor_with_seed(map, fps, seed) {
             Ok(c) => c.streaming(),
             Err(e) => {
                 totals.render_errors.fetch_add(1, Relaxed);

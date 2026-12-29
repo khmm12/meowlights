@@ -1,4 +1,5 @@
 //! Only locally approved sources enter the playback clock. Uploads are inert.
+mod audition;
 mod buffer;
 mod follow;
 mod timeline;
@@ -52,6 +53,10 @@ struct Playback {
     revision: String,
     stop: AtomicBool,
     frames: AtomicU64,
+    audition: audition::Mailbox,
+}
+fn random_seed() -> Result<u32> {
+    getrandom::u32().map_err(|_| anyhow::anyhow!("OS randomness unavailable"))
 }
 impl Playback {
     fn new(revision: String) -> Result<Arc<Self>> {
@@ -70,7 +75,7 @@ impl Playback {
         } else {
             "playing"
         };
-        json!({"ok":true,"state":state,"session":self.id,"revision":self.revision,"frames":frames})
+        json!({"ok":true,"state":state,"session":self.id,"revision":self.revision,"frames":frames,"effects_busy":self.audition.busy()})
     }
     fn play(
         &self,
@@ -81,7 +86,11 @@ impl Playback {
     ) -> Result<()> {
         let program = &deck.approved[&self.revision];
         let map = &deck.target.map;
-        buffer::with_buffer(program, map, totals, |mut frames| {
+        let candidate = random_seed()?;
+        // Reserve before priming, but do not start a sync epoch before preflight.
+        let shared = deck.sync.as_ref().map(|t| t.reserve_seed(candidate));
+        let seed = shared.as_deref().copied().unwrap_or(candidate);
+        buffer::with_buffer(program, map, totals, seed, |mut frames| {
             // Prepare the local start before acquiring RT. A late join can
             // seek outside the buffer, but only after a successful preflight.
             frames.prime(0, &self.stop)?;
@@ -111,14 +120,16 @@ impl Playback {
                 {
                     frames.prime(slot_at(start.elapsed(), program.fps), &self.stop)?;
                 }
+                let mut overlay = self.audition.receiver();
                 play_clock(program.fps, start, &self.stop, |slot, skipped| {
-                    let frame = frames.sample(slot)?;
+                    let frame = overlay.sample(slot, frames.sample(slot)?);
                     totals.skipped.fetch_add(skipped, Relaxed);
                     if let Some(sender) = sender {
                         sender.send(frame)?;
                     } else {
                         std::hint::black_box(frame);
                     }
+                    overlay.sent();
                     self.frames.fetch_add(1, Relaxed);
                     totals.frames.fetch_add(1, Relaxed);
                     Ok(())
@@ -271,6 +282,9 @@ impl Player {
     }
     pub fn monitor(&mut self, state: &std::path::Path, shutdown: bool) {
         self.closed |= shutdown;
+        if let Some(p) = self.current() {
+            p.audition.monitor(state);
+        }
         if self.closed
             && let Some(follower) = &self.following
         {

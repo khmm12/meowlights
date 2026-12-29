@@ -77,6 +77,13 @@ impl Output {
         if self.deck.follow == Some(meowlights_config::Follow::Rt) {
             status["follow_rt"] = json!(true);
         }
+        if role.controls()
+            && let Some(program) = status["revision"]
+                .as_str()
+                .and_then(|r| self.deck.approved.get(r))
+        {
+            status["playable_effects"] = json!(program.snapshot.effect_names());
+        }
         status["role"] = json!(role);
         status["instance"] = json!(self.deck.instance);
         status["live"] = json!(self.deck.device.is_some());

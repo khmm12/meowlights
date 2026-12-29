@@ -5,7 +5,7 @@ mod devices;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meowlights_client::Client;
-use meowlights_protocol::{Management, Role};
+use meowlights_protocol::{EffectCue, Management, PlayEffects, Role};
 use meowlights_studio::{Project, Score, Target, Workspace};
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -104,6 +104,30 @@ struct Start {
     target: Option<String>,
     revision: String,
     instance: String,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Audition {
+    /// Required on a rig: exact output ID from list_targets. Omit otherwise.
+    target: Option<String>,
+    /// Current output instance from player_status.
+    instance: String,
+    /// Current playing session from player_status, including follow_rt.
+    session: String,
+    /// Play 1 to 16 cues in order, at most 120 seconds total.
+    #[schemars(length(min = 1, max = 16))]
+    effects: Vec<AuditionCue>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AuditionCue {
+    /// Exact file stem of a Lua or Wasm scene in the active approval. No paths.
+    effect: String,
+    /// Cue duration in whole seconds (at least 1).
+    #[schemars(range(min = 1, max = 120))]
+    seconds: u32,
+    /// Omit for a server-generated seed. The response includes the seed for replay; zero is valid.
+    seed: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -349,6 +373,26 @@ impl Studio {
             .await
     }
     #[tool(
+        description = "On explicit request, play a short one-shot sequence of approved procedural effects on an already playing output. May affect real lights. Uses the current instance and session from player_status. The advancing base show resumes automatically; no configuration changes."
+    )]
+    async fn play_effects(&self, Parameters(p): Parameters<Audition>) -> CallToolResult {
+        let request = PlayEffects {
+            instance: p.instance,
+            session: p.session,
+            effects: p
+                .effects
+                .into_iter()
+                .map(|cue| EffectCue {
+                    effect: cue.effect,
+                    seconds: cue.seconds,
+                    seed: cue.seed,
+                })
+                .collect(),
+        };
+        self.on_player(p.target, move |c, id| c.play_effects(id, request))
+            .await
+    }
+    #[tool(
         description = "Stop a specific playback session on explicit request. May affect real lights. Check player_status afterward."
     )]
     async fn stop_player(&self, Parameters(p): Parameters<Stop>) -> CallToolResult {
@@ -395,7 +439,7 @@ fn routes(role: Option<Role>, management: Management) -> ToolRouter<Studio> {
             Management::Static => {}
         }
     } else {
-        for name in ["play_project", "stop_player"] {
+        for name in ["play_project", "play_effects", "stop_player"] {
             tool_router.remove_route(name);
         }
     }
@@ -475,6 +519,49 @@ mod tests {
             assert!(!router.has_route("get_config"));
             assert!(!router.has_route("set_scene_transition"));
         }
+    }
+
+    #[test]
+    fn effect_audition_is_listed_only_for_operators() {
+        for management in [Management::Static, Management::Config, Management::Devices] {
+            for role in [
+                None,
+                Some(Role::Reader),
+                Some(Role::Author),
+                Some(Role::Operator),
+            ] {
+                assert_eq!(
+                    routes(role, management).has_route("play_effects"),
+                    role == Some(Role::Operator)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effect_audition_arguments_and_wire_contract_are_strict() {
+        let mut wire = json!({
+            "instance": "instance",
+            "session": "session",
+            "effects": [{"effect": "wave", "seconds": 1}, {"effect": "wave", "seconds": 2, "seed": 0}]
+        });
+        let args: Audition = serde_json::from_value(wire.clone()).unwrap();
+        assert!(args.target.is_none());
+        assert_eq!(args.effects[0].seed, None);
+        assert_eq!(args.effects[1].seed, Some(0));
+        let request: PlayEffects = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+
+        wire["effects"][0]["sead"] = json!(0);
+        assert!(serde_json::from_value::<Audition>(wire.clone()).is_err());
+        assert!(serde_json::from_value::<PlayEffects>(wire.clone()).is_err());
+        wire["effects"][0].as_object_mut().unwrap().remove("sead");
+        wire["target"] = json!("fir");
+        let args: Audition = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(args.target.as_deref(), Some("fir"));
+        assert!(serde_json::from_value::<PlayEffects>(wire.clone()).is_err());
+        wire["revision"] = json!("not accepted");
+        assert!(serde_json::from_value::<Audition>(wire).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{Program, Track};
 use crate::valid_target;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, encoded_len, engine::general_purpose::STANDARD};
-use meowlights_studio::{Project, Snapshot, Target, digest, layout_fingerprint};
+use meowlights_studio::{Project, Seed, Snapshot, Target, digest, layout_fingerprint};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,7 +39,7 @@ struct Scene {
     fps: Option<u32>,
     duration: String,
     #[serde(default, deserialize_with = "present")]
-    seed: Option<u32>,
+    seed: Option<Seed>,
     #[serde(default, deserialize_with = "present")]
     transition: Option<Transition>,
 }
@@ -85,7 +85,7 @@ struct ResolvedScene {
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<String>,
     seconds: u32,
-    seed: u32,
+    seed: Seed,
     fade_ms: u32,
     transition: Option<ResolvedTransition>,
 }

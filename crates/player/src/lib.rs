@@ -1,4 +1,5 @@
 //! Render a seekable offline cycle or sample a bounded streaming cursor.
+mod audition;
 mod cursor;
 #[cfg(test)]
 mod cursor_tests;
@@ -28,6 +29,61 @@ use std::{
 pub use transition::TransitionAsset;
 use transition::{Blend, Transition};
 
+/// A literal effect seed, or one derived per session or playlist iteration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Seed {
+    Session,
+    Iteration,
+    #[serde(untagged)]
+    Fixed(u32),
+}
+
+// Derived enum decoding also accepts maps such as {"session": null}.
+// Only scalar seeds are valid in either YAML or JSON.
+impl<'de> Deserialize<'de> for Seed {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a u32, session or iteration")]
+        enum Scalar {
+            Number(u32),
+            Text(String),
+        }
+        match Scalar::deserialize(d)? {
+            Scalar::Number(n) => Ok(Self::Fixed(n)),
+            Scalar::Text(s) => match s.as_str() {
+                "session" => Ok(Self::Session),
+                "iteration" => Ok(Self::Iteration),
+                _ => Err(serde::de::Error::custom(
+                    "expected a u32, session or iteration",
+                )),
+            },
+        }
+    }
+}
+
+impl Default for Seed {
+    fn default() -> Self {
+        Self::Fixed(0)
+    }
+}
+
+impl Seed {
+    fn resolve(self, root: u32, scene: usize, cycle: u64) -> u32 {
+        if let Self::Fixed(value) = self {
+            return value;
+        }
+        // Fixed-width inputs keep the mapping stable across platforms and seeks.
+        let mut hash = Sha256::new();
+        hash.update(root.to_le_bytes());
+        hash.update((scene as u32).to_le_bytes());
+        if matches!(self, Self::Iteration) {
+            hash.update(cycle.to_le_bytes());
+        }
+        u32::from_le_bytes(hash.finalize()[..4].try_into().unwrap())
+    }
+}
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Score {
@@ -41,7 +97,7 @@ struct Scene {
     file: PathBuf,
     seconds: u32,
     #[serde(default)]
-    seed: u32,
+    seed: Seed,
     #[serde(skip_serializing_if = "Option::is_none")]
     fade_ms: Option<u32>,
     transition: Option<Transition>,
@@ -96,7 +152,7 @@ struct FileScene {
     file: PathBuf,
     seconds: u32,
     #[serde(default)]
-    seed: u32,
+    seed: Seed,
     fade_ms: Option<u32>,
     transition: Option<Transition>,
     fps: Option<u32>,
@@ -109,6 +165,10 @@ impl FileScene {
 
     fn check_source(&self) -> Result<()> {
         if self.file.extension().is_some_and(|ext| ext == "wrgb") {
+            ensure!(
+                matches!(self.seed, Seed::Fixed(_)),
+                "dynamic seeds require a procedural effect"
+            );
             ensure!(
                 matches!(self.fps, Some(1..=240))
                     && self.layout.as_ref().is_some_and(|s| !s.is_empty()),
@@ -125,13 +185,13 @@ impl FileScene {
 }
 
 enum Source<'a> {
-    Effect(Renderer<'a>),
+    Effect(Renderer<'a>, u32),
     Recording(Recording<'a>),
 }
 impl Source<'_> {
-    fn sample(&mut self, ns: u64, seed: u32) -> Result<&[u8]> {
+    fn sample(&mut self, ns: u64) -> Result<&[u8]> {
         match self {
-            Self::Effect(effect) => effect.sample(ns / 1000, seed),
+            Self::Effect(effect, seed) => effect.sample(ns / 1000, *seed),
             Self::Recording(recording) => Ok(recording.sample(ns)),
         }
     }
@@ -262,6 +322,8 @@ impl Snapshot {
         i: usize,
         layout: &mut Option<String>,
         recording_checked: bool,
+        root: u32,
+        cycle: u64,
     ) -> Result<Source<'a>> {
         let s = &self.data.score.scenes[i];
         let bytes = &self.data.assets[&s.file];
@@ -279,7 +341,8 @@ impl Snapshot {
                 };
                 check.map(|()| Source::Recording(Recording::from_validated(map, bytes, rate)))
             }
-            _ => Renderer::from_asset(map, &s.file, bytes).map(|(r, _)| Source::Effect(r)),
+            _ => Renderer::from_asset(map, &s.file, bytes)
+                .map(|(r, _)| Source::Effect(r, s.seed.resolve(root, i, cycle))),
         }
         .with_context(|| format!("load {}", s.file.display()))
     }
@@ -313,7 +376,6 @@ impl Snapshot {
             scene: i,
             duration_ns: self.fade_ns(i),
             tail_ns: u64::from(prev.seconds) * 1_000_000_000,
-            seed: prev.seed,
         })
     }
 
@@ -354,12 +416,12 @@ impl Snapshot {
         let mut previous = None;
         for (i, s) in scenes.iter().enumerate() {
             ensure!(!cancel(), "render cancelled");
-            let mut next = self.open_source(map, i, &mut layout, false)?;
+            let mut next = self.open_source(map, i, &mut layout, false, 0, 0)?;
             let start = data.len();
             for k in 0..s.seconds * fps {
                 ensure!(!cancel(), "render cancelled");
                 let ns = frame_ns(u64::from(k), fps);
-                data.extend_from_slice(next.sample(ns, s.seed)?);
+                data.extend_from_slice(next.sample(ns)?);
             }
             if let Some(old) = previous.replace(next) {
                 blend(i, old, &mut data[start..])?;
@@ -395,12 +457,11 @@ struct Fade<'a> {
     scene: usize,
     duration_ns: u64,
     tail_ns: u64,
-    seed: u32,
 }
 
 impl Fade<'_> {
     fn apply(&mut self, slot: u64, ns: u64, frame: &mut [u8]) -> Result<()> {
-        let outgoing = self.outgoing.sample(self.tail_ns + ns, self.seed)?;
+        let outgoing = self.outgoing.sample(self.tail_ns + ns)?;
         self.blend
             .apply(ns as f64 / self.duration_ns as f64, outgoing, frame)
             .with_context(|| format!("scenes[{}].transition frame {slot}", self.scene))

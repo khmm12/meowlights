@@ -41,7 +41,7 @@ impl Service {
                 Err(Code::FORBIDDEN)
             }
             "push" if !role.writes() => Err(Code::FORBIDDEN),
-            "play" | "stop" if !role.controls() => Err(Code::FORBIDDEN),
+            "play" | "play_effects" | "stop" if !role.controls() => Err(Code::FORBIDDEN),
             _ => Ok((id, role)),
         }
     }
@@ -55,7 +55,12 @@ impl Service {
         let denied = |_| Code::UNAUTHORIZED;
         let invalid = |_| Code::BAD_REQUEST;
         let conflict = |_| Code::CONFLICT;
-        if target.is_some() && !matches!(action, "status" | "geometry" | "play" | "stop") {
+        if target.is_some()
+            && !matches!(
+                action,
+                "status" | "geometry" | "play" | "play_effects" | "stop"
+            )
+        {
             return Err(Code::NOT_FOUND);
         }
         if action == "pair" {
@@ -106,6 +111,13 @@ impl Service {
                 }
                 player
                     .start(output.deck.clone(), revision, &instance, grant)
+                    .map_err(conflict)?
+            }
+            "play_effects" => {
+                let request = parse(body)?;
+                let output = self.output(target).ok_or(Code::NOT_FOUND)?;
+                output
+                    .play_effects(request, grant, &self.state, &self.shutdown)
                     .map_err(conflict)?
             }
             "stop" => {
@@ -165,6 +177,8 @@ async fn request(
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
     let (limit, seconds) = if action == "push" {
         (8 << 20, 12)
+    } else if action == "play_effects" {
+        (8192, 2)
     } else {
         (2048, 2)
     };

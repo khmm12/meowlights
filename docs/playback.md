@@ -23,6 +23,7 @@ done
 {"scenes":[{"file":"effects/fireflies.lua","seconds":10,"seed":42}]}
 ```
 
+- Streaming `server run` also accepts `"seed":"session"` and `"seed":"iteration"` for effects. See [seed modes](config.md#vary-an-effect). Offline renders and standalone `serve` use the deterministic first lap.
 - Paths resolve relative to the JSON file. Only load trusted local scores. Each `seconds` includes the incoming `fade_ms`; omitted seed and fade default to zero. A single scene loops without a transition. Both animations advance during every blend, including last → first.
 - [Lua and WASM shaders](config.md) can return their own RGBW. Scene `fade_ms` overrides the global duration, including `0` for a cut.
 - Without `transition`, the fade covers the entire installation at once. A [mask](../transitions/helix.rs) returns the arrival time per point in [0,1] via `meowlights::transition!`. `feather` is the fraction of the fade spent blending each light (strictly between 0 and 1). Masks require two or more scenes and a positive fade.

@@ -14,6 +14,101 @@ fn snapshot(score: Value, assets: &[(&str, &[u8])]) -> Snapshot {
 }
 
 #[test]
+fn score_seeds_require_an_integer_or_exact_mode() {
+    for seed in [
+        json!("7"),
+        json!(null),
+        json!(true),
+        json!(-1),
+        json!(4294967296u64),
+        json!(1.5),
+        json!("random"),
+        json!({"session": null}),
+    ] {
+        let raw = json!({"scenes":[{"file":"a.lua","seconds":1,"seed":seed}]});
+        assert!(
+            serde_json::from_value::<Score>(raw.clone()).is_err(),
+            "{seed}"
+        );
+        assert!(serde_json::from_value::<FileScore>(raw).is_err(), "{seed}");
+    }
+}
+
+// Encode all four bytes so comparisons observe the exact seed seen by Lua.
+const SEED: &[u8] = b"return function(x,y,z,u,t,s) return (s>>16)&255,(s>>8)&255,s&255,s>>24 end";
+
+#[test]
+fn seed_scope_is_independent_of_rate_and_render_history() {
+    let map = map();
+    let s = snapshot(
+        json!({"scenes":[
+            {"file":"a.lua","seconds":1,"seed":42},
+            {"file":"a.lua","seconds":1,"seed":"session"},
+            {"file":"a.lua","seconds":1,"seed":"session"},
+            {"file":"a.lua","seconds":1,"seed":"iteration"}
+        ]}),
+        &[("a.lua", SEED)],
+    );
+    let sample = |root, second: u64| {
+        let mut frame = [0; 12];
+        s.cursor_with_seed(&map, 45, root)
+            .unwrap()
+            .render_into(second * 45, &mut frame)
+            .unwrap();
+        frame
+    };
+    assert_eq!(&sample(17, 0)[..4], &42u32.to_be_bytes());
+    assert_eq!(sample(17, 0), sample(18, 4));
+    assert_ne!(sample(17, 1), sample(17, 2));
+    assert_eq!(sample(17, 1), sample(17, 5));
+    assert_ne!(sample(17, 1), sample(18, 1));
+    assert_ne!(sample(17, 3), sample(18, 3));
+    assert_ne!(sample(17, 3), sample(17, 7));
+    assert_ne!(sample(17, 3), sample(17, 3 + (4u64 << 32)));
+    let mut live = s.cursor_with_seed(&map, 30, 17).unwrap().streaming();
+    let mut frame = [0; 12];
+    for slot in (0..240).chain([301, 810, 1050]) {
+        live.render_into(slot, &mut frame, |_, e| panic!("{e}"))
+            .unwrap();
+        assert_eq!(frame, sample(17, slot / 30));
+    }
+}
+
+#[test]
+fn iteration_wrap_uses_previous_tail_even_on_a_seek() {
+    let map = map();
+    let s = snapshot(
+        json!({"fade_ms":500,"scenes":[
+            {"file":"a.lua","seconds":1,"seed":"iteration"},
+            {"file":"a.lua","seconds":1,"seed":"iteration"}
+        ]}),
+        &[("a.lua", SEED)],
+    );
+    let cycle = s.compile(&map, 4).unwrap();
+    let mut cursor = s.cursor(&map, 4).unwrap();
+    let mut frames = [[0; 12]; 24];
+    for (slot, frame) in frames.iter_mut().enumerate() {
+        cursor.render_into(slot as u64, frame).unwrap();
+        if slot < 8 {
+            assert_eq!(frame, cycle.frame(slot as u64));
+        }
+    }
+    assert_eq!(frames[0], frames[7]);
+    assert_ne!(frames[7], frames[15]);
+    for slot in [4, 8, 12, 16, 20] {
+        assert_eq!(frames[slot], frames[slot - 1]);
+        for k in [slot, slot + 1] {
+            let mut seek = [0; 12];
+            s.cursor(&map, 4)
+                .unwrap()
+                .render_into(k as u64, &mut seek)
+                .unwrap();
+            assert_eq!(seek, frames[k]);
+        }
+    }
+}
+
+#[test]
 fn mixed_stream_matches_offline_across_wraps_and_discontinuities() {
     let map = map();
     let clip = [[16; 12], [32; 12], [64; 12]].concat();
@@ -301,6 +396,34 @@ fn live_recovery_skips_two_scenes_across_wrap_without_shifting_the_clock() {
         assert_eq!(frame[1], red, "slot {slot}");
     }
     assert_eq!(errors, [5, 12]);
+}
+
+#[test]
+fn bad_iteration_does_not_disable_future_seeds() {
+    let m = map();
+    let bad = Seed::Iteration.resolve(0, 0, 0);
+    let lua = format!(
+        "return function(x,y,z,u,t,s) if s=={bad} then error('bad seed') end return 55,0,0,0 end"
+    );
+    let s = snapshot(
+        json!({"scenes":[{"file":"a.lua","seconds":1,"seed":"iteration"}, {"file":"b.lua","seconds":1}]}),
+        &[
+            ("a.lua", lua.as_bytes()),
+            ("b.lua", b"return function() return 20,0,0,0 end"),
+        ],
+    );
+    let mut live = s.cursor(&m, 4).unwrap().streaming();
+    let mut frame = [0; 12];
+    let mut errors = vec![];
+    for slot in 0..12 {
+        live.render_into(slot, &mut frame, |sample, _| {
+            errors.push(sample);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frame[1], if slot < 8 { 20 } else { 55 });
+    }
+    assert_eq!(errors, [0]);
 }
 
 #[test]

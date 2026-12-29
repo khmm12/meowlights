@@ -114,6 +114,23 @@ pub struct Play {
     pub revision: String,
     pub instance: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayEffects {
+    pub instance: String,
+    pub session: String,
+    pub effects: Vec<EffectCue>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectCue {
+    /// Exact scene file stem in the active approval, not a path.
+    pub effect: String,
+    pub seconds: u32,
+    /// Omit to generate a seed; an explicit zero is valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stop {

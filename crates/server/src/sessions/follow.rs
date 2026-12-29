@@ -190,6 +190,13 @@ impl Follower {
         }
         state.status()
     }
+    pub(super) fn playback(&self) -> Option<Arc<Playback>> {
+        let state = self.state.lock().unwrap();
+        if state.closed || self.worker.is_finished() {
+            return None;
+        }
+        state.active.clone()
+    }
     pub(super) fn stop(&self, id: &str) -> Result<Value> {
         self.state.lock().unwrap().stop(id)
     }

@@ -91,6 +91,11 @@ fn mixed_show_continues_recording_tail_through_wrap() {
 }
 #[test]
 fn rejects_missing_or_misplaced_recording_fields() {
+    for seed in ["iteration", "session"] {
+        let mut clip = scene();
+        clip["seed"] = json!(seed);
+        assert!(recording(clip, &[0; 12]).is_err());
+    }
     for field in ["fps", "layout"] {
         let mut clip = scene();
         clip.as_object_mut().unwrap().remove(field);

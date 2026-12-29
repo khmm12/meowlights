@@ -35,11 +35,23 @@ The top-level `status` field `management` distinguishes `static` (including rigs
 
 - `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
-- `operator` also gets `play_project` and `stop_player`. In static mode the server approves trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup; both flags are repeatable, up to 32 approvals total. Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
+- `operator` also gets `play_project`, `play_effects` and `stop_player`. In static mode the server approves trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup; both flags are repeatable, up to 32 approvals total. Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
 
 **Playback:** check `status` for `live`, `approved`, `instance` and the target. Run `remote --profile PROFILE play REV --instance INSTANCE` only on an idle player. `starting` is not success: check for `playing` and increasing `frames`. Disconnecting does not stop the loop. Use `remote --profile PROFILE stop SESSION` and verify `idle`. A new boot invalidates old instance IDs. In single-player mode `server run` is simulated unless the owner supplies **both** `--map MAP --device PIN` alongside approval. One player controls one device; see the [transport limitations](playback.md). Ctrl+C attempts restoration; check the controller on failure.
 
 **Privacy:** keep server state, invitations and profiles out of Git, chat and shared folders. Protect them with OS permissions (private ACLs on Windows). The profile is a bearer credential until revoked. On the server, `server revoke --state .meowlights-server GRANT_ID` invalidates the invite/profile and signals any session started by it to stop. It does not erase downloaded copies. If pairing fails after redemption, revoke and issue a new invitation.
+
+## Play effects once
+
+On a **playing** output (including `follow_rt`), an operator can call MCP `play_effects` or POST `/v1/targets/{id}/play_effects` (`/v1/play_effects` for an unnamed player). Pass `target` separately in MCP for a named output. Take both IDs and `playable_effects` from that output's current status:
+
+```json
+{"instance":"INSTANCE","session":"SESSION","effects":[{"effect":"top","seconds":12},{"effect":"relay","seconds":12,"seed":42}]}
+```
+
+Only unambiguous Lua/WASM scene stems in the **active approval** qualify. No arbitrary paths, drafts, unused assets, recordings or transitions. Only the selected output changes. Each entry starts at time zero with a hard cut. Omit `seed` for a fresh unsigned 32-bit value per entry; zero is explicit. The response echoes `session`, total `seconds` and the resolved `effects` array for replay.
+
+One list at a time: 1–16 entries, positive whole seconds, ≤120 s total, ≤24 MiB of frames and an 8 s render budget. Preparation happens before any frame is replaced. Success requires the first frame to be sent (simulated on virtual outputs); it does not confirm UDP delivery. A malformed body returns 400, an unauthorized role 403, a stale, busy or invalid request 409. Verify `effects_busy` then its return to false in the same session. The underlying clock keeps running. After the list or operator revocation, the current base frame returns. Stopping the session or leaving RT discards the list; it never restarts the controller or edits a playlist. `stop_player` stops the **whole session**, not just the list.
 
 ## Streaming playback
 
@@ -47,7 +59,7 @@ In every server mode, approval keeps an immutable snapshot of the score and asse
 
 A background worker fills a bounded frame buffer; it does not talk to the device. The sender follows the playback clock, repeats the last good frame on underrun and discards stale frames instead of falling behind. Playback can exceed 64 MiB in projected frame bytes: the shared 128 MiB approval budget counts assets and buffers, not full cycles. The duration limit is unchanged. The default prefetch is 2 seconds in all modes; override it with [`server.prefetch`](config.md#connect-an-installation) in YAML mode.
 
-The server logs and counts runtime errors. If a transition fails, it tries the incoming scene without the transition. If a scene fails, the next working scene fills its remaining time without shifting the rest of the show. The failed scene stays disabled for the session. Playback ends if no scene can render.
+The server logs and counts runtime errors. If a transition fails, it tries the incoming scene without the transition. If a scene fails, the next working scene fills its remaining time without shifting the rest of the show. The failed scene stays disabled for the session unless it uses `seed: iteration`, in which case it can run again on the next lap. Playback ends if no scene can render.
 
 ## Find lights and assign a playlist
 

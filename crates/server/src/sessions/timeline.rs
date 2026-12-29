@@ -1,13 +1,23 @@
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
+};
 
-/// Session membership is the only shared state. Members advance independently
-/// from the same epoch without locking around sleeps, controller I/O or sends.
+/// Members advance independently from the same epoch without locking around
+/// sleeps, controller I/O or sends.
 #[derive(Default)]
-pub(crate) struct Timeline(Mutex<Option<Active>>);
+pub(crate) struct Timeline(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    active: Option<Active>,
+    seed: Weak<u32>,
+}
 
 struct Active {
     epoch: Instant,
     members: usize,
+    _seed: Option<Arc<u32>>,
 }
 
 pub(crate) struct Member<'a> {
@@ -16,11 +26,25 @@ pub(crate) struct Member<'a> {
 }
 
 impl Timeline {
+    /// Reserve before priming. Overlapping producers and members share a root,
+    /// but a failed prime neither starts the clock nor pins the next root.
+    pub(crate) fn reserve_seed(&self, candidate: u32) -> Arc<u32> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(seed) = state.seed.upgrade() {
+            return seed;
+        }
+        let seed = Arc::new(candidate);
+        state.seed = Arc::downgrade(&seed);
+        seed
+    }
+
     pub(crate) fn join(&self, now: impl FnOnce() -> Instant) -> Member<'_> {
         let mut state = self.0.lock().unwrap();
-        let active = state.get_or_insert_with(|| Active {
+        let State { active, seed } = &mut *state;
+        let active = active.get_or_insert_with(|| Active {
             epoch: now(),
             members: 0,
+            _seed: seed.upgrade(),
         });
         active.members += 1;
         Member {
@@ -33,10 +57,10 @@ impl Timeline {
 impl Drop for Member<'_> {
     fn drop(&mut self) {
         let mut state = self.timeline.0.lock().unwrap();
-        let active = state.as_mut().unwrap();
+        let active = state.active.as_mut().unwrap();
         active.members -= 1;
         if active.members == 0 {
-            *state = None;
+            state.active = None;
         }
     }
 }
@@ -45,6 +69,26 @@ impl Drop for Member<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn priming_shares_seed_without_starting_the_clock() {
+        let timeline = Timeline::default();
+        let first = timeline.reserve_seed(7);
+        let second = timeline.reserve_seed(9);
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        let start = Instant::now();
+        let member = timeline.join(|| start);
+        assert_eq!(member.epoch, start);
+        drop(second);
+        assert_eq!(*timeline.reserve_seed(11), 7);
+        let late = timeline.join(|| panic!("clock already started"));
+        drop(member);
+        assert_eq!(*timeline.reserve_seed(12), 7);
+        drop(late);
+        assert_eq!(*timeline.reserve_seed(13), 13);
+        assert_eq!(*timeline.reserve_seed(15), 15);
+    }
 
     #[test]
     fn existing_epoch_survives_late_join_and_first_exit() {

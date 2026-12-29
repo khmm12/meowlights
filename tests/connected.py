@@ -47,6 +47,7 @@ async def tools(profile, workspace, role, offline):
         }.isdisjoint(names)
         assert ("push_project" in names) == (role != "reader")
         assert ("play_project" in names) == (role == "operator")
+        assert ("play_effects" in names) == (role == "operator")
         assert {"list_projects", "pull_project", "player_status"} <= names
 
         async def call(tool, **kw):
@@ -82,6 +83,14 @@ async def tools(profile, workspace, role, offline):
             await asyncio.sleep(0.2)
             current = await call("player_status")
             assert current["state"] == "playing" and current["frames"] > 0, current
+            cues = [{"effect": current["playable_effects"][0], "seconds": 1, "seed": 0}]
+            result = await call(
+                "play_effects",
+                instance=status["instance"],
+                session=started["session"],
+                effects=cues,
+            )
+            assert result["effects"] == cues
             assert (await call("stop_player", session=started["session"]))["state"] == "idle"
         return rev
 

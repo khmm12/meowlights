@@ -17,6 +17,10 @@ Use `config get --config meowlights.yaml` to read the revision even for long pla
 
 Open [meowlights.yaml](../meowlights.yaml) and [playlists/winter.yaml](../playlists/winter.yaml). The first file sets the bind address, metrics, edit policy and which playlist belongs to each device. The second defines an ordered loop. Copy the tree to your own directory before customizing. Paths are relative to the main file. The kit's example uses Lua only. Use strict YAML 1.2 with unique keys, no custom tags, anchors, aliases or merges. Use ordinary files, not links. Mount the directory, not an individual file, for atomic replacement.
 
+## Vary an effect
+
+For example: `- {effect: snow, duration: 12s, seed: iteration}`. On the streaming server, `iteration` varies the seed per scene on each lap of the playlist, `session` only on a new playback session. Synchronized outputs share a random root: use matching scene indices for matching seeds. A number fixes the seed (default 0). Offline previews use a repeatable first lap, not a prediction of the next live run. An effect must actually use its seed to vary.
+
 ## Use a recorded clip
 
 For [WRGB recordings](playback.md), run `./meowlights --json inspect --map tree.json` on the **original** capture. Substitute `layout` for `LAYOUT` below, copy the capture to `layouts/LAYOUT.json` (use that same digest in the filename) and the raw clip to `recordings/snow.wrgb`. Use one layout per playlist, the recording's own `fps` (1–240) and no seed. Omit `layout` for effect-only playlists.
