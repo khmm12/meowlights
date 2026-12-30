@@ -61,6 +61,8 @@ python3 tests/package.py
 
 [Buildx](../.github/workflows/release.yml) uses the tested Linux kits and checks Winter on AMD64 and ARM64. Only a version tag publishes to GHCR and GitHub Releases. `SHA256SUMS` covers the five kits; GitHub lists the OCI archive’s SHA-256 on the release page.
 
-Branches and pull requests run lint, documentation and architecture checks, and Rust workspace tests on Linux. Push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Only a version tag push builds all five kits and runs integration tests from the Linux archive. Publication requires those checks, the regular CI checks and image smoke tests.
+Branches and pull requests run lint, documentation and architecture checks and Linux workspace tests. On `main`, version tags and manual CI runs, Windows and macOS workspace tests start alongside Linux and cross-compilation. On a push to `main`, the cross build only runs on a cache miss. CI caches Rust dependencies per job, OS, architecture and compiler, plus pip downloads and Zig’s global cache. Tags read caches from `main` and never write them.
 
-[Native checks](../.github/workflows/native.yml) run on the tag in parallel with publication. Windows and macOS runners exercise their respective archives from the same run and test the workspace. These checks do not gate publication. Mac builds are not notarized.
+Use **CI → Run workflow** on a branch to rehearse packaging without publishing. Manual runs and version tags always rebuild all five kits, verify them and run integration tests from the Linux archive. [Native checks](../.github/workflows/native.yml) exercise the Windows and macOS archives from that run, not locally built binaries. Mac builds are not notarized.
+
+To publish, push a `vX.Y.Z` tag matching the workspace version at a green CI commit. Publication requires quality checks, all three workspace test jobs, kit verification, integration tests and image smoke tests. Native archive checks still run in parallel with publication.

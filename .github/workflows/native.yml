@@ -25,7 +25,3 @@ jobs:
           rustup default stable
           rustup target add wasm32-unknown-unknown
           python3 scripts/native.py
-      - name: Native workspace tests
-        run: |
-          rustup default stable
-          cargo test --locked --workspace --release

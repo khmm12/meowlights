@@ -13,17 +13,25 @@ concurrency:
 
 jobs:
   quality:
+    env:
+      RUFF_VERSION: '0.14.10'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref_type == 'branch' && github.event_name != 'pull_request' }}
+          key: ruff-${{ env.RUFF_VERSION }}
+          cache-directories: ~/.cache/pip
       - name: Format and lint
         run: |
-          rustup default stable
           rustup component add rustfmt clippy
-          python3 -m pip install ruff==0.14.10
+          python3 -m pip install "ruff==$RUFF_VERSION"
           cargo fmt --all --check
           rustfmt --edition 2024 --check effects/*.rs transitions/*.rs crates/cli/templates/*.rs
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -35,19 +43,33 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
   test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os == 'ubuntu-latest' && 'test' || format('test ({0})', matrix.os) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON((github.ref_type == 'tag' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+              && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref_type == 'branch' && github.event_name != 'pull_request' }}
       - name: Test workspace
-        run: |
-          rustup default stable
-          cargo test --locked --workspace --release
+        run: cargo test --locked --workspace --release
 
   kits:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # Tags can restore main's caches, not the previous tag's. On a main push
+    # build only to fill a missing cache; never reuse an archive across runs.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main'))
+    env:
+      WARM_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
     defaults:
@@ -61,11 +83,23 @@ jobs:
       - name: Check release version
         run: |
           version=$(python3 scripts/package.py --version)
-          test "$GITHUB_REF_NAME" = "v$version"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
           echo "KIT_VERSION=$version" >> "$GITHUB_ENV"
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cross
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref_type == 'branch' && github.event_name != 'pull_request' }}
+          key: ${{ hashFiles('.github/workflows/ci.yml', '.goreleaser.yaml', 'scripts/darwin.sh') }}
+          cache-directories: |
+            ~/.cache/pip
+            ~/.cache/zig
       - name: Cross compilers, QEMU, FFmpeg and MCP client
+        if: env.WARM_ONLY != 'true' || steps.cross.outputs.cache-hit != 'true'
         run: |
-          rustup default stable
           rustup target add wasm32-unknown-unknown
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 qemu-user libc6-arm64-cross libgcc-s1-arm64-cross ffmpeg
@@ -75,10 +109,12 @@ jobs:
           ln -sf "$(python -c 'import ziglang; print(ziglang.__path__[0])')/zig" "$VIRTUAL_ENV/bin/zig"
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        if: env.WARM_ONLY != 'true' || steps.cross.outputs.cache-hit != 'true'
         with:
           version: v2.20.7
           args: release --snapshot --clean --timeout 45m
       - name: Verify all kits and run integration tests from the Linux archive
+        if: env.WARM_ONLY != 'true'
         run: |
           (cd dist && sha256sum --strict -c SHA256SUMS)
           python3 tests/package.py
@@ -93,6 +129,7 @@ jobs:
           sudo unshare -n sh -ec 'ip link set lo up; exec runuser -u "$1" -- python3 "$2" "$3"' \
             sh "$USER" "$GITHUB_WORKSPACE/tests/transport.py" "$PWD/meowlights"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.WARM_ONLY != 'true'
         with:
           name: kits
           path: |
@@ -103,6 +140,7 @@ jobs:
           retention-days: 7
 
   release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [quality, test, kits]
     permissions:
       contents: write
@@ -110,5 +148,6 @@ jobs:
     uses: ./.github/workflows/release.yml
 
   native:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: kits
     uses: ./.github/workflows/native.yml
