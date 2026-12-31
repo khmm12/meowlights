@@ -1,7 +1,7 @@
 ---
 name: meowlights
 description: Use for MeowLights effects. Build, preview and export.
-version: 0.18.0
+version: 0.18.1
 ---
 # MeowLights • offline effect author
 

@@ -7,7 +7,7 @@ Install the custom component from the **same revision** as the server. Stock 0.1
 ## Connect
 
 1. Start a [private TLS server](server.md) with named physical outputs and an endpoint reachable from HA. Keep existing TLS state; do not reinitialize it. YAML `--read-only` protects configuration, not the lights. A virtual rehearsal is not a lamp.
-2. Extract the `meowlights-<version>-home-assistant.zip` [release archive](https://github.com/khmm12/meowlights/releases) into your HA config directory, or copy `custom_components/meowlights` there from the matching source tree. Restart HA. Start with one previously unmanaged light. Do not have a second integration polling the same controller.
+2. In the built-in Marketplace, add `https://github.com/khmm12/meowlights` as a custom **Integration** repository. Install **MeowLights** at the server’s version (Marketplace support starts with 0.18.1). Restart HA if prompted. Start with one previously unmanaged light. Do not have a second integration polling the same controller.
 3. On the server, replace each placeholder with an exact controller UID from `device list --state .meowlights-server`. Give HA only the lights it needs; remove the second `--uid` for a single device.
 
 ```sh

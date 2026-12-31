@@ -1,5 +1,6 @@
 """Verify GoReleaser kits against the exact Cargo outputs and staged files."""
 
+import json
 import os
 import shutil
 import sys
@@ -22,6 +23,19 @@ from package import (  # noqa: E402
 
 def files(root):
     return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+
+
+class MarketplaceTests(unittest.TestCase):
+    def test_integration_repository(self):
+        # Marketplace validates the repository root before looking at the component.
+        repo = json.loads((ROOT / "hacs.json").read_text(encoding="utf-8"))
+        component = ROOT / "custom_components/meowlights/manifest.json"
+        manifest = json.loads(component.read_text(encoding="utf-8"))
+        self.assertEqual(repo["name"], manifest["name"])
+        self.assertFalse(repo.get("content_in_root"))
+        self.assertFalse(repo.get("zip_release"))
+        self.assertEqual(manifest["domain"], "meowlights")
+        self.assertEqual(manifest["version"], VERSION)
 
 
 class BinaryTests(unittest.TestCase):
