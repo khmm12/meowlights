@@ -5,7 +5,7 @@ use crate::{sessions::Timeline, xled};
 use anyhow::{Context, Result, ensure};
 use meowlights_config::{self as config, Installation, Tree};
 use meowlights_protocol::ConfigCommand as Command;
-use meowlights_studio::{Target, bounded, digest};
+use meowlights_studio::{bounded, digest};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -129,6 +129,14 @@ impl Managed {
             .filter(|b| lookup(&b.uid).is_none())
             .filter_map(|b| b.sync.as_ref())
             .collect();
+        // Missing geometry blocks playback for the entire clock, not the bridges.
+        let blocked_groups: BTreeSet<_> = config
+            .root
+            .devices
+            .values()
+            .filter(|b| lookup(&b.uid).is_some_and(|d| !d.has_layout()))
+            .filter_map(|b| b.sync.as_ref())
+            .collect();
         for (id, b) in &config.root.devices {
             let Some(saved) = lookup(&b.uid) else {
                 continue;
@@ -137,14 +145,17 @@ impl Managed {
                 continue;
             }
             let device = saved.enrollment();
-            let track = b.playlist.as_ref().map(|name| {
+            let playable =
+                saved.has_layout() && !b.sync.as_ref().is_some_and(|g| blocked_groups.contains(g));
+            let track = b.playlist.as_ref().filter(|_| playable).map(|name| {
                 rehearsed.insert(name.as_str());
                 &config.tracks[name]
             });
+            let follow = track.and_then(|_| b.follow());
             let reuse = current.get(id).filter(|old| {
                 old.config == device
                     && old.output.sync == b.sync
-                    && old.output.deck.follow == b.follow()
+                    && old.output.deck.follow == follow
                     && old
                         .output
                         .deck
@@ -157,28 +168,29 @@ impl Managed {
             {
                 clocks.entry(group).or_default();
             }
-            planned.push((id, b, device, track, reuse));
+            planned.push((id, b, device, track, follow, reuse));
         }
-        for (id, b, device, track, reuse) in planned {
+        for (id, b, device, track, follow, reuse) in planned {
             let sync = b.sync.as_deref().and_then(|g| clocks.get(g)).cloned();
             let entry = match (reuse, sync) {
                 (Some(old), None) => old.clone(),
                 (_, sync) => {
-                    let geometry = device.geometry()?;
-                    let target = Target::from_capture(&geometry, false)?;
+                    let target = device.target()?;
                     let prepared = track
-                        .map(|t| t.prepare(&target, svc.fps, config.root.server.prefetch))
+                        .map(|t| {
+                            t.prepare(target.renderable()?, svc.fps, config.root.server.prefetch)
+                        })
                         .transpose()
                         .with_context(|| format!("devices.{id}"))?;
                     let deck = Deck {
-                        follow: b.follow(),
+                        follow,
                         target,
                         device: Some(device.pin()?),
                         approved: BTreeMap::new(),
                         sync,
                         instance: auth::random()?,
                     };
-                    Entry::freeze(id, &device, geometry, deck, prepared, b.sync.clone())?
+                    Entry::freeze(id, &device, deck, prepared, b.sync.clone())?
                 }
             };
             devices::charge(&mut remaining, entry.bytes())?;
@@ -240,11 +252,23 @@ impl Managed {
             })
             .map(|(id, _)| id)
             .collect();
+        let blocked: Vec<_> = config
+            .root
+            .devices
+            .iter()
+            .filter(|(id, b)| {
+                b.playlist.is_some()
+                    && plan
+                        .entries
+                        .get(*id)
+                        .is_some_and(|e| e.output.deck.approved.is_empty())
+            })
+            .map(|(id, _)| id)
+            .collect();
         files.listeners.lock().unwrap().install(listeners);
         *desired = plan;
         let pending = self.reconcile_files(svc, files, desired);
-        *files.report.write().unwrap() =
-            json!({"revision":config.revision,"needs_enrollment":missing,"pending":pending});
+        *files.report.write().unwrap() = json!({"revision":config.revision,"needs_enrollment":missing,"playback_blocked":blocked,"pending":pending});
     }
     pub(super) fn reload_files(
         &self,
@@ -427,5 +451,17 @@ devices:
         replaced["a"].output.deck.sync.as_ref().unwrap(),
         replaced["b"].output.deck.sync.as_ref().unwrap()
     ));
+    // Keep both bridges but do not arm either member of a partially mapped pair.
+    let mut partial = device("b");
+    partial["layout"] = Value::Null;
+    partial["pin"]["count"] = json!(2);
+    let mixed =
+        serde_json::from_value(json!({"version":1,"devices":{"a":device("a"),"b":partial}}))?;
+    let config = Installation::compile(&Tree::read(&path)?)?;
+    let blocked = managed.build_files(&svc, &config, &mixed)?;
+    for id in ["a", "b"] {
+        let deck = &blocked[id].output.deck;
+        assert!(deck.approved.is_empty() && deck.follow.is_none());
+    }
     Ok(())
 }

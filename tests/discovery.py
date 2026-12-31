@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from follow import CLI, LOOPBACK, controller, put, wait_for
+from player import count, layout
 from rig import WAVE, studio_rig
 
 
@@ -54,6 +55,51 @@ def busy():
     with (Path.home() / ".local/state/meowlights/controllers" / key).open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+def factory(cli):
+    from config import tree
+
+    cli.init()
+    line = dict(
+        source="linear", synthesized=True, coordinates=[dict(x=i, y=i) for i in range(count)]
+    )
+    with controller(cli.root, "success", capture=line) as (s, pin), broadcast(pin) as fixture:
+        local = ("--state", cli.state, *fixture)
+        registry = cli.state / "devices.json"
+        saved = cli.run("device", "add", "fixture", "--id", "strip", *local)["device"]
+        assert saved["surface"] == "linear" and not s.playlist_reads
+        old = registry.read_bytes()
+        capture = ("device", "capture-layout", "strip", *local)
+        cli.run(*capture, "--managed", bad=True)
+        assert registry.read_bytes() == old
+        s.layout = layout
+        cli.run("device", "refresh", "strip", *local)
+        assert (
+            json.loads(registry.read_bytes())["devices"]["strip"]["layout"]["source"]
+            == "linear"
+        )
+        path = tree(cli.root / "config", "127.0.0.1:7491")
+        before = registry.read_bytes()
+        reads = s.maps
+        cli.run(*capture, bad=True)
+        cli.run(*capture, "--config", path, "--managed", bad=True)
+        # YAML calls this UID 'fir', not 'strip'. Check before contacting it.
+        cli.run(*capture, "--config", path, bad=True)
+        assert registry.read_bytes() == before and s.maps == reads
+        path.write_text(path.read_text().split("    playlist:")[0])
+        mapped = cli.run(*capture, "--config", path)["device"]
+        assert mapped["surface"] == layout["source"]
+        after = registry.read_bytes()
+        assert (
+            json.loads(after)["devices"]["strip"]["pin"]
+            == json.loads(old)["devices"]["strip"]["pin"]
+        )
+        cli.run(*capture, "--managed", bad=True)
+        assert registry.read_bytes() == after and not s.playlist_reads and not s.writes
+        print(
+            "PASS factory strip, explicit first camera map, no implicit remap or playlist reads"
+        )
 
 
 def standalone(cli):
@@ -233,6 +279,9 @@ if __name__ == "__main__":
         os.environ["HOME"] = os.environ["USERPROFILE"] = td
         os.environ["XDG_STATE_HOME"] = str(Path(td) / "xdg")
         exe = Path(sys.argv[1]).resolve()
+        strip = Path(td) / "strip"
+        strip.mkdir()
+        factory(CLI(exe, strip))
         first = Path(td) / "standalone"
         first.mkdir()
         standalone(CLI(exe, first))

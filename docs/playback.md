@@ -64,7 +64,7 @@ When the player takes over RT (not [follow_rt](server.md#follow_rt)), the monito
 ./target/release/meowlights --json export effects/fireflies.lua --map tree.json --max-frames 300 -o tree-frames
 ```
 
-Use a saved Twinkly-style JSON object: `source` is `2d` or `3d`, `synthesized` is `false`, `coordinates` is a wire-ordered array of objects with `x`, `y` and, for volumes, `z`. See the [synthetic example](../examples/spruce.json). Axes normalize separately. Coincident points share a sample but retain their physical addresses. Omit `--map` to simulate the spruce.
+For camera maps, `source` is `2d` or `3d`, `synthesized` is `false`, and `coordinates` is a wire-ordered array of objects with `x`, `y` and, for volumes, `z`. See the [synthetic example](../examples/spruce.json). Axes normalize separately. Coincident points share a sample but retain their physical addresses. Factory `linear` maps (`synthesized: true`, strictly increasing `x`) render in wire order along a horizontal strip, not as measured positions. Omit `--map` to simulate the spruce.
 
 - `movie.wrgb` — headerless frames, four bytes **W R G B** per physical LED. Re-render after remapping. Share the script or WASM, not the recording.
 - `movie.xled` — text interchange (`frames leds 4 fps`, then one hex row per frame), not an official Twinkly app import.

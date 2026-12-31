@@ -74,7 +74,21 @@ The server logs and counts runtime errors. If a transition fails, it tries the i
 ./meowlights server run --state ./lights-state --manage-devices
 ```
 
-`add` logs in to capture the saved layout, firmware and fallback playlist. Do not enroll a controller already in use by another player. `fir` is your own local ID. `assign` approves one loop, **not** a command to play it. Local `--show` reads trusted files on the server host; keep them accessible there. Reassign after editing the playlist or its assets. Nothing is uploaded to the controller’s movie library.
+`add` checks identity and firmware and captures a stable layout when available. It never reads or creates an onboard playlist. `device list` reports `surface`:
+
+- `2d` / `3d`: camera map.
+- `linear`: factory wire order, not measured positions. Procedural effects see a horizontal strip (`u` from 0 to 1, `x = 2u − 1`, `y = 0.5`, `z = 0`). A recording for a camera map cannot be replayed as a strip.
+- `unmapped`: no coordinates (empty array or HTTP 404). Use XLED without a YAML playlist. Playback and map-based tools are unavailable. A malformed or changing map is an error, not an empty layout.
+
+An `unmapped` output with a YAML playlist still serves XLED. The server blocks its playback and that of its sync peers, lists their IDs in `config.playback_blocked` in status, and leaves other groups running.
+
+To adopt the first camera map, remove the device's playlist, follow and sync settings, stop the server, map it in Twinkly, then run `./meowlights device capture-layout fir --state ./lights-state --config ./meowlights.yaml` locally. Use the registry ID and the actual server YAML: assignments are checked by controller UID, even under another name. Use `--managed` instead of `--config` only for registry-only installations. Review the map before assigning playback again. `refresh` only updates the address and name.
+
+Back up `devices.json` before upgrading: older servers cannot read new enrollments. **Upgrade connected MCP and authoring clients before enrolling a linear or unmapped device.** Older clients fetch every map at startup and can fail to connect to the entire rig. Reconnect after layout changes.
+
+`follow_rt` streams only in externally selected RT. It never chooses a fallback. Only temporary takeover (manual play or `follow_playlist`) needs an active onboard playlist. The player snapshots its ID, ordered entries and selection at takeover, and checks the playlist before restoring. Existing playlist pins still apply.
+
+Do not enroll a controller already in use by another player. `fir` is your own local ID. `assign` approves one loop, **not** a command to play it. Local `--show` reads trusted files on the server host; keep them accessible there. Reassign after editing the playlist or its assets. Nothing is uploaded to the controller’s movie library.
 
 **From another computer.** Start a **separate fresh** managed setup or skip `add` if `fir` already exists. Pair as `operator` using the steps above. With `--profile`, discovery runs on the **server’s LAN**. Use the revision returned by `push` in place of `REV`:
 

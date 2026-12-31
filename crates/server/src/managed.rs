@@ -4,7 +4,7 @@ use super::{Deck, Output, Player, Service, auth};
 use crate::devices::{self, Device, Edit, Registry};
 use anyhow::{Context, Result, ensure};
 use meowlights_protocol::DeviceCommand as Command;
-use meowlights_studio::{Prepared, Target, bounded, digest};
+use meowlights_studio::{Prepared, bounded, digest};
 use meowlights_twinkly::{Controller, discovery::Options};
 use serde_json::{Value, json};
 use std::{
@@ -225,9 +225,9 @@ impl Managed {
             let deck = &entry.output.deck;
             let mut owner = None;
             if entry.output.deck.follow.is_some() && !transfer && renamed.is_none() {
-                let Ok(held) = Controller::acquire(
+                let Ok(held) = Controller::acquire_count(
                     deck.device.as_deref().expect("managed pin"),
-                    &deck.target.map,
+                    deck.target.leds(),
                 ) else {
                     continue;
                 };
@@ -288,9 +288,9 @@ impl Entry {
             Some(owner) => owner.into(),
             None => {
                 let mut lease = previous.context("missing owner")?;
-                lease.controller = lease.controller.rebind(
+                lease.controller = lease.controller.rebind_count(
                     deck.device.as_deref().context("missing pin")?,
-                    &deck.target.map,
+                    deck.target.leds(),
                 )?;
                 lease
             }
@@ -307,8 +307,7 @@ impl Entry {
             .follow(deck.clone(), revision.clone(), owner)
     }
     fn build(svc: &Service, id: &str, config: &Device) -> Result<Self> {
-        let geometry = config.geometry()?;
-        let target = Target::from_capture(&geometry, false)?;
+        let target = config.target()?;
         let prepared = config.prepare(&svc.library, &target, svc.fps)?;
         let deck = Deck {
             sync: None,
@@ -320,12 +319,11 @@ impl Entry {
             device: Some(config.pin()?),
             instance: auth::random()?,
         };
-        Self::freeze(id, config, geometry, deck, prepared, None)
+        Self::freeze(id, config, deck, prepared, None)
     }
     fn freeze(
         id: &str,
         config: &Device,
-        geometry: Vec<u8>,
         mut deck: Deck,
         prepared: Option<Prepared>,
         sync: Option<String>,
@@ -340,7 +338,6 @@ impl Entry {
         let output = Arc::new(Output {
             id: Some(id.to_owned()),
             sync,
-            geometry,
             deck: Arc::new(deck),
             player: Mutex::new(Player::default()),
         });

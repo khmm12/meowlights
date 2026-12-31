@@ -213,7 +213,7 @@ impl Output {
         let playback = self.player.lock().unwrap().playing(&request.session)?;
         let lease = playback.audition.reserve(grant)?;
         let program = &self.deck.approved[&playback.revision];
-        let map = &self.deck.target.map;
+        let map = &self.deck.target.renderable()?.map;
         let bytes = u64::from(seconds) * u64::from(program.fps) * map.leds() as u64 * 4;
         ensure!(bytes <= 24 << 20, "effect list exceeds 24 MiB");
         // Validate and render the entire list before changing a single frame.

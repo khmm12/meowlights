@@ -11,7 +11,7 @@ use control::Control;
 pub use control::Expired as SessionExpired;
 pub use control::MonitorLost;
 use meowlights_core::Layout;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     net::{Ipv4Addr, UdpSocket},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,22 +26,30 @@ struct Target {
     uid: String,
     code: String,
     fw: String,
-    playlist: String,
+    #[serde(deserialize_with = "required_playlist")]
+    playlist: Option<String>,
     count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_port: Option<u16>,
 }
+
+// Serde otherwise treats a missing Option field as explicit null.
+fn required_playlist<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
+}
+
 impl Target {
     fn parse(bytes: &[u8], count: usize) -> Result<Self> {
         let pin: Self = serde_json::from_slice(bytes)?;
         ensure!(
             pin.count == count
                 && (2..=4096).contains(&count)
-                && [&pin.uid, &pin.code, &pin.fw, &pin.playlist]
+                && [&pin.uid, &pin.code, &pin.fw]
                     .iter()
-                    .all(|v| !v.trim().is_empty()),
+                    .all(|v| !v.trim().is_empty())
+                && pin.playlist.as_ref().is_none_or(|v| !v.trim().is_empty()),
             "invalid controller pin"
         );
         ensure!(
@@ -85,7 +93,11 @@ pub struct Controller {
 }
 impl Controller {
     pub fn acquire(config: &[u8], map: &Layout) -> Result<Self> {
-        let pin = Target::parse(config, map.leds())?;
+        Self::acquire_count(config, map.leds())
+    }
+    /// Acquire a lease without requiring a layout, e.g. for bridge-only use.
+    pub fn acquire_count(config: &[u8], count: usize) -> Result<Self> {
+        let pin = Target::parse(config, count)?;
         let mut lease = lease::Lease::acquire(&pin)?;
         lease.clear()?;
         Ok(Self {
@@ -102,8 +114,12 @@ impl Controller {
         connection
     }
     /// Hand off the same UID's exclusive lease without a gap between followers.
-    pub fn rebind(mut self, config: &[u8], map: &Layout) -> Result<Self> {
-        let pin = Target::parse(config, map.leds())?;
+    pub fn rebind(self, config: &[u8], map: &Layout) -> Result<Self> {
+        self.rebind_count(config, map.leds())
+    }
+    /// Hand off the same UID's lease without requiring a layout.
+    pub fn rebind_count(mut self, config: &[u8], count: usize) -> Result<Self> {
+        let pin = Target::parse(config, count)?;
         ensure!(
             pin.uid == self.pin.uid,
             "cannot transfer ownership to another controller"
@@ -255,6 +271,10 @@ impl Connection<'_> {
     ) -> Result<T> {
         let control = &mut self.0;
         let pin = control.target;
+        ensure!(
+            map.leds() == pin.count,
+            "layout LED count differs from controller pin"
+        );
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.connect((pin.ip, pin.udp_port.unwrap_or(7777)))?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
@@ -384,6 +404,36 @@ fn combine<T>(result: Result<T>, monitor: Result<()>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_requires_an_explicit_playlist_string_or_null() {
+        let mut pin = serde_json::json!({"ip":"192.168.1.1","uid":"fixture","code":"TEST","fw":"test","count":2});
+        assert!(Target::parse(pin.to_string().as_bytes(), 2).is_err());
+        for value in [
+            serde_json::json!(""),
+            serde_json::json!(" \t"),
+            serde_json::json!(1),
+        ] {
+            pin["playlist"] = value;
+            assert!(Target::parse(pin.to_string().as_bytes(), 2).is_err());
+        }
+        pin["playlist"] = serde_json::Value::Null;
+        assert!(
+            Target::parse(pin.to_string().as_bytes(), 2)
+                .unwrap()
+                .playlist
+                .is_none()
+        );
+        pin["playlist"] = serde_json::json!("Pinned");
+        assert_eq!(
+            Target::parse(pin.to_string().as_bytes(), 2)
+                .unwrap()
+                .playlist
+                .as_deref(),
+            Some("Pinned")
+        );
+    }
+
     #[test]
     fn callback_cannot_impersonate_a_controller_override() {
         for monitor in [Ok(()), Err(anyhow::anyhow!("poll"))] {

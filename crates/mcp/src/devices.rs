@@ -61,7 +61,7 @@ impl Studio {
     }
 
     #[tool(
-        description = "With explicit approval, log in to the selected controller and register its saved layout on the paired server. Reconnect to load newly active targets."
+        description = "With explicit approval, log in to the selected controller and register it on the paired server with its layout if available. No onboard playlist required. Reconnect to load newly active targets."
     )]
     async fn add_device(&self, Parameters(p): Parameters<Add>) -> CallToolResult {
         self.device(Command::Add {

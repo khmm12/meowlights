@@ -20,7 +20,7 @@ impl Layout {
         &self.wire
     }
     pub fn volume(&self) -> bool {
-        self.volume
+        self.surface == geometry::Surface::Volume
     }
     pub fn physical_points(&self) -> impl Iterator<Item = [f32; 4]> + '_ {
         self.wire.iter().map(|&id| self.sites[id])

@@ -1,7 +1,7 @@
 //! Desired devices, distinct from the runtime and from the portable project library.
 //! All writers share this transaction. The wire format cannot name a local path,
 //! choose a network address, supply a pin, or change the server's discovery scope.
-use crate::auth;
+use crate::{auth, sessions::OutputTarget};
 use anyhow::{Context, Result, ensure};
 use meowlights_core::Layout;
 use meowlights_protocol::{DeviceCommand as Command, valid_digest, valid_target};
@@ -57,8 +57,17 @@ impl Device {
     pub(crate) fn conflicts(&self, other: &Self) -> bool {
         self.same_controller(other) || self.pin["ip"] == other.pin["ip"]
     }
-    pub(crate) fn geometry(&self) -> Result<Vec<u8>> {
-        Layout::geometry_only(&serde_json::to_vec(&self.layout)?)
+    pub(crate) fn has_layout(&self) -> bool {
+        !self.layout.is_null()
+    }
+    pub(crate) fn target(&self) -> Result<OutputTarget> {
+        if !self.has_layout() {
+            let count = serde_json::from_value(self.pin["count"].clone())?;
+            return Ok(OutputTarget::BridgeOnly(count));
+        }
+        let geometry = Layout::geometry_only(&serde_json::to_vec(&self.layout)?)?;
+        let target = Target::from_capture(&geometry, false)?;
+        Ok(OutputTarget::Mapped { target, geometry })
     }
     pub(crate) fn pin(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self.pin)?)
@@ -69,12 +78,13 @@ impl Device {
     pub(crate) fn prepare(
         &self,
         library: &Workspace,
-        target: &Target,
+        target: &OutputTarget,
         fps: u32,
     ) -> Result<Option<Prepared>> {
         let Some(a) = &self.assignment else {
             return Ok(None);
         };
+        let target = target.renderable()?;
         let prefetch = Prefetch::default();
         let prepared = match &a.source {
             Source::Project(hash) => library.load(hash)?.prepare(target, fps, prefetch)?,
@@ -94,7 +104,7 @@ impl Device {
             Source::Project(hash) => Some(hash),
             _ => None,
         });
-        json!({"id":id,"name":self.name,"uid":self.pin["uid"],"code":self.pin["code"],"count":self.pin["count"],"ip":self.pin["ip"],"assigned":self.assignment.is_some(),"revision":revision,"follow_playlist":self.following()})
+        json!({"id":id,"name":self.name,"uid":self.pin["uid"],"code":self.pin["code"],"count":self.pin["count"],"ip":self.pin["ip"],"surface":self.layout["source"].as_str().unwrap_or("unmapped"),"assigned":self.assignment.is_some(),"revision":revision,"follow_playlist":self.following()})
     }
 }
 
@@ -142,8 +152,11 @@ impl Registry {
         let mut pins = Vec::new();
         for (id, dev) in &self.devices {
             ensure!(valid_target(id), "invalid device ID");
-            let map = Target::from_capture(&dev.geometry()?, false)?;
-            pins.push((dev.pin()?, map.map.leds()));
+            let target = dev.target()?;
+            if dev.assignment.is_some() {
+                target.renderable()?;
+            }
+            pins.push((dev.pin()?, target.leds()));
         }
         Controller::validate_set(pins.iter().map(|(pin, n)| (pin.as_slice(), *n)))
     }
@@ -151,7 +164,7 @@ impl Registry {
         let mut budget = BUDGET;
         let library = Workspace::open(&state.join("library"))?;
         for d in self.devices.values() {
-            let target = Target::from_capture(&d.geometry()?, false)?;
+            let target = d.target()?;
             if let Some(prepared) = d.prepare(&library, &target, self.fps)? {
                 charge(&mut budget, prepared.bytes())?;
             }
@@ -225,10 +238,39 @@ impl Registry {
                     Device {
                         name: c.name.clone(),
                         pin: serde_json::from_slice(&pin)?,
-                        layout: serde_json::from_slice(&Layout::geometry_only(&map)?)?,
+                        layout: map
+                            .as_deref()
+                            .map(serde_json::from_slice)
+                            .transpose()?
+                            .unwrap_or(Value::Null),
                         assignment: None,
                     },
                 );
+                Ok(id)
+            }
+            Edit::CaptureLayout { id, config } => {
+                let device = self.device(&id)?;
+                check_unassigned(device, config.as_deref())?;
+                ensure!(
+                    device.layout.is_null() || device.layout["source"] == "linear",
+                    "camera layout already enrolled"
+                );
+                let uid = device.uid().context("missing device UID")?;
+                let items = discovery::discover(options)?;
+                let candidate = discovery::select(&items, uid)?;
+                ensure!(
+                    candidate.uid == uid
+                        && device.pin["ip"] == candidate.ip.to_string()
+                        && device.pin["code"] == candidate.code
+                        && device.pin["count"] == candidate.count,
+                    "controller changed; check identity and refresh address first"
+                );
+                let (pin, map) = discovery::capture(candidate, options)?;
+                let pin: Value = serde_json::from_slice(&pin)?;
+                ensure!(pin["fw"] == device.pin["fw"], "firmware mismatch");
+                let layout: Value = serde_json::from_slice(&map.context("missing camera layout")?)?;
+                ensure!(layout["synthesized"] == false, "map the controller first");
+                device.layout = layout;
                 Ok(id)
             }
             Edit::Command(Command::Refresh { id }) => {
@@ -256,6 +298,10 @@ impl Registry {
 
 pub(crate) enum Edit {
     Command(Command),
+    CaptureLayout {
+        id: String,
+        config: Option<PathBuf>,
+    },
     LocalShow {
         id: String,
         show: PathBuf,
@@ -321,6 +367,41 @@ fn local_edit(state: &Path, options: &Options, edit: Edit) -> Result<Value> {
 }
 pub fn local(state: &Path, options: &Options, command: Command) -> Result<Value> {
     local_edit(state, options, Edit::Command(command))
+}
+fn check_unassigned(device: &Device, config: Option<&Path>) -> Result<()> {
+    ensure!(
+        device.assignment.is_none(),
+        "cannot replace an assigned layout"
+    );
+    if let Some(path) = config {
+        let uid = device.uid().context("missing device UID")?;
+        let root = meowlights_config::Tree::read(path)?.root()?;
+        ensure!(
+            !root
+                .devices
+                .values()
+                .any(|b| b.uid == uid && b.playlist.is_some()),
+            "remove this controller's YAML playlist before capturing a layout"
+        );
+    }
+    Ok(())
+}
+/// Explicit local opt-in. A routine DHCP refresh never approves a new map.
+pub fn capture_layout(
+    state: &Path,
+    options: &Options,
+    id: String,
+    config: Option<&Path>,
+) -> Result<Value> {
+    let edit = Edit::CaptureLayout {
+        id,
+        config: config.map(Path::to_owned),
+    };
+    transaction(state, options, edit, |registry, id| {
+        registry.validate_shows(state)?;
+        // The YAML file may have changed during discovery and capture.
+        check_unassigned(&registry.devices[id], config)
+    })
 }
 pub fn assign_show(state: &Path, id: &str, show: &Path, follow_playlist: bool) -> Result<Value> {
     local_edit(

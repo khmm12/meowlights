@@ -246,7 +246,7 @@ impl Studio {
         CallToolResult::structured(json!({"targets":targets}))
     }
     #[tool(
-        description = "Inspect the pinned map (target required on a rig): 3d uses angular u, 2d horizontal u; y increases upward."
+        description = "Inspect the pinned map (target required on a rig): 3d uses angular u, 2d horizontal u, linear uses wire order at y=0.5."
     )]
     fn inspect_layout(&self, Parameters(p): Parameters<TargetChoice>) -> CallToolResult {
         match self.select(p.target.as_deref()) {

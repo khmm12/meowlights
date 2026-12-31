@@ -117,7 +117,7 @@ impl Service {
             "leds",
             "gauge",
             "Output addresses in the render target.",
-            s.output.deck.target.map.leds()
+            s.output.deck.target.leds()
         );
         series!(
             s,

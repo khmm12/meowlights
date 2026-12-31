@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from discovery import broadcast
-from follow import CLI, controller
+from follow import CLI, controller, wait_for
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from player import count
@@ -52,6 +52,21 @@ async def session(cli, profile, stage):
                 assert "push_project" not in tools
             return
         assert TOOLS.issubset(tools), tools
+        if stage == "mixed":
+            [mapped] = (await call("list_targets"))["targets"]
+            assert mapped["id"] == "fir"
+            targets = (await call("player_status"))["targets"]
+            assert {t["id"] for t in targets} == {"fir", "bare"}
+            assert (
+                next(t for t in targets if t["id"] == "bare")["target"]["surface"]
+                == "unmapped"
+            )
+            await call("inspect_layout", target="bare", bad=True)
+            rev = cli.remote("push", cli.root / "fir.json")["revision"]
+            await call(
+                "assign_playlist", id="bare", revision=rev, follow_playlist=False, bad=True
+            )
+            return
         if stage == "add":
             assert not (await call("list_devices"))["devices"]
             await call("discover_devices", bad=True, address="127.0.0.1")
@@ -86,7 +101,22 @@ def exercise(cli):
             asyncio.run(session(cli, profile, role))
         asyncio.run(session(cli, cli.profile, "add"))
         asyncio.run(session(cli, cli.profile, "assign"))
+        registry = cli.state / "devices.json"
+        data = json.loads(registry.read_bytes())
+        bare = json.loads(registry.read_bytes())["devices"]["fir"]
+        bare["pin"].update(uid="other", ip="127.0.0.2")
+        bare.update(layout=None, assignment=None)
+        data["devices"]["bare"] = bare
+        staged = registry.with_suffix(".tmp")
+        staged.write_text(json.dumps(data))
+        staged.replace(registry)
+        wait_for("mixed rig", lambda: len(cli.remote("status")["targets"]) == 2)
+        asyncio.run(session(cli, cli.profile, "mixed"))
+        assert json.loads(registry.read_bytes()) == data
         assert s.sessions == 1 and not s.writes and not s.frames
+        print(
+            "PASS MCP retains mapped targets beside bridge-only devices, no unmapped assignment"
+        )
         print(
             "PASS MCP role gates, empty registry, discovery, add, refresh, geometry, approval without playback"
         )

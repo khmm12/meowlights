@@ -38,7 +38,7 @@ pub struct Device {
 enum Action {
     /// Find compatible Twinkly controllers without logging in or registering them
     Discover,
-    /// Register a controller by UID or unique exact name, capturing its saved layout
+    /// Register a controller by UID or unique exact name, capturing a layout when available
     Add {
         selector: String,
         /// New output ID (lowercase, starting with a letter)
@@ -62,6 +62,16 @@ enum Action {
     },
     /// Rediscover a registered controller after its network address changes
     Refresh { id: String },
+    /// Adopt a first camera map on an unassigned factory device (local, release the bridge first)
+    CaptureLayout {
+        id: String,
+        /// Check the server's YAML installation for playback assignments by UID
+        #[arg(long, required_unless_present = "managed", conflicts_with = "managed")]
+        config: Option<PathBuf>,
+        /// Confirm this registry is used without a YAML installation
+        #[arg(long)]
+        managed: bool,
+    },
 }
 
 pub(super) fn fixture_ports(s: &str) -> Result<(u16, u16, u16), &'static str> {
@@ -90,7 +100,10 @@ impl Device {
                     && self.interface.is_none()
                     && self.address.is_none()
                     && self.discovery_fixture.is_none()
-                    && !matches!(self.command, Action::Assign { show: Some(_), .. }),
+                    && !matches!(
+                        self.command,
+                        Action::Assign { show: Some(_), .. } | Action::CaptureLayout { .. }
+                    ),
                 "--profile cannot be combined with local state, files or discovery options"
             );
         }
@@ -100,7 +113,15 @@ impl Device {
     pub fn run(self) -> Result<Value> {
         self.validate()?;
         let local_state = || self.state.map_or_else(paths::state, Ok);
+        let options = Options {
+            interface: self.interface,
+            address: self.address,
+            fixture: self.discovery_fixture,
+        };
         let command = match self.command {
+            Action::CaptureLayout { id, config, .. } => {
+                return devices::capture_layout(&local_state()?, &options, id, config.as_deref());
+            }
             Action::Discover => Command::Discover {},
             Action::List => Command::List {},
             Action::Add { selector, id } => Command::Add { selector, id },
@@ -124,11 +145,6 @@ impl Device {
         if let Some(path) = self.profile {
             return Client::open(&path)?.devices(command);
         }
-        let options = Options {
-            interface: self.interface,
-            address: self.address,
-            fixture: self.discovery_fixture,
-        };
         devices::local(&local_state()?, &options, command)
     }
 }

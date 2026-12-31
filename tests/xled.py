@@ -10,7 +10,8 @@ from itertools import pairwise
 from aiohttp import ClientSession
 from config import sandbox
 from discovery import broadcast
-from follow import LOOPBACK, WatchController, controller, wait_for
+from follow import LOOPBACK, WatchController, WatchServer, controller, wait_for
+from player import count
 from ttls.client import Twinkly
 
 
@@ -304,7 +305,97 @@ async def run(cli, path, s):
             print("PASS overrides, UID revocation, manual playback, no POST replay")
 
 
+class EmptyLamp(Lamp):
+    def do_GET(self):
+        s = self.server
+        assert isinstance(s, WatchServer)
+        path = self.path.removeprefix("/xled/v1/")
+        if s.case == "linear" and path in ("playlist", "playlist/current"):
+            s.playlist_reads.append(path)
+            return self.reply(404)
+        if s.case == "unmapped" and path == "led/layout/full":
+            s.maps += 1
+            return self.reply(404)
+        return super().do_GET()
+
+
+async def empty_bridge(surface):
+    with sandbox() as (cli, path), controller(cli.root, surface) as (s, pin):
+        s.RequestHandlerClass = EmptyLamp
+        s.mode = "off"
+        s.reject = False
+        s.values = {
+            "led/out/brightness": {"mode": "enabled", "value": 100},
+            "movies": {"movies": []},
+        }
+        if surface == "linear":
+            s.layout = {
+                "source": "linear",
+                "synthesized": True,
+                "coordinates": [
+                    {"x": i / (count - 1), "y": i / (count - 1)} for i in range(count)
+                ],
+            }
+        port = free_port()
+        bridge = (
+            path.read_text().split("    playlist:")[0]
+            + f'    xled: {{listen: "{LOOPBACK}:{port}"}}\n'
+        )
+        if surface == "unmapped":
+            bridge += "    playlist: winter\n    follow_rt: true\n"
+        path.write_text(bridge)
+        opts = ("--config", path)
+        cli.admin("init", *opts)
+        with broadcast(pin) as fixture:
+            cli.run(
+                "device", "add", "fixture", "--id", "saved", "--state", cli.state, *fixture
+            )
+        assert s.maps >= 2 and not s.playlist_reads
+
+        def status():
+            return cli.remote("--target", "fir", "status")
+
+        with cli.server(*opts):
+            initial = status()
+            assert initial["target"]["surface"] == surface, initial
+            assert not initial["approved"] and not initial["following"]
+            blocked = ["fir"] if surface == "unmapped" else []
+            assert cli.remote("status")["config"]["playback_blocked"] == blocked
+            async with ClientSession() as session:
+                lamp = Twinkly(f"{LOOPBACK}:{port}", session, timeout=5)
+                assert (await lamp.get_details())["device_name"] == "Test"
+                assert (await lamp.get_mode())["mode"] == "off"
+                assert (await lamp.get_saved_movies())["movies"] == []
+                assert (await lamp.get_brightness())["value"] == 100
+                if surface == "linear":
+                    await lamp.set_brightness(65)
+                    assert (await lamp.get_brightness())["value"] == 65
+                    assert not s.frames and s.writes == ["led/out/brightness"]
+                    temp = path.with_suffix(".tmp")
+                    temp.write_text(bridge + "    playlist: winter\n    follow_rt: true\n")
+                    temp.replace(path)
+                    wait_for("winter follower", lambda: status().get("follow_rt"))
+                    await lamp.set_mode("rt")
+                    wait_for("linear RT frames", lambda: len(s.frames) >= 4)
+                    assert status()["state"] == "playing"
+                    await lamp.turn_off()
+                    wait_for("manual override", lambda: status()["state"] == "idle")
+                    assert s.mode == "off" and not await lamp.is_on()
+                else:
+                    assert not s.writes and not s.frames
+                    path.write_text(bridge.split("    playlist:")[0])
+                    wait_for(
+                        "unassigned bridge",
+                        lambda: not cli.remote("status")["config"]["playback_blocked"],
+                    )
+                    assert (await lamp.get_mode())["mode"] == "off"
+        assert not s.playlist_reads, s.playlist_reads
+        print(f"PASS {surface} bridge without onboard playlist or movies")
+
+
 if __name__ == "__main__":
+    asyncio.run(empty_bridge("linear"))
+    asyncio.run(empty_bridge("unmapped"))
     with sandbox() as (cli, path), controller(cli.root, "bridge") as (s, pin):
         s.RequestHandlerClass = Lamp
         s.frames = Frames()

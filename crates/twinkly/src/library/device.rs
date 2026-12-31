@@ -14,6 +14,7 @@ pub struct Approval<'a> {
 struct Session<'a> {
     api: Control<'a>,
     pin: &'a Target,
+    playlist_uid: &'a str,
     bundle: &'a Bundle,
 }
 impl Session<'_> {
@@ -41,7 +42,7 @@ impl Session<'_> {
         };
         state.validate(self.pin.count)?;
         ensure!(
-            state.playlist.unique_id == self.pin.playlist,
+            state.playlist.unique_id == self.playlist_uid,
             "unexpected playlist UUID"
         );
         self.api.require(&state.mode)?;
@@ -168,6 +169,10 @@ impl Session<'_> {
 /// Without approval the only POSTs are authentication. Never switch modes.
 pub fn online(bundle: &Bundle, config: &[u8], approval: Option<Approval<'_>>) -> Result<Value> {
     let pin = Target::parse(config, bundle.map.leds())?;
+    let playlist_uid = pin
+        .playlist
+        .as_deref()
+        .context("library storage requires an explicit playlist pin")?;
     let mut lease = Lease::acquire(&pin)?;
     if approval.is_none() {
         lease.clear()?;
@@ -177,6 +182,7 @@ pub fn online(bundle: &Bundle, config: &[u8], approval: Option<Approval<'_>>) ->
     let mut session = Session {
         api: Control::new(&pin, &token, &mut auth),
         pin: &pin,
+        playlist_uid,
         bundle,
     };
     // Login may disrupt another client. Check identity and storage first.
@@ -193,5 +199,24 @@ pub fn online(bundle: &Bundle, config: &[u8], approval: Option<Approval<'_>>) ->
             Ok(plan)
         }
         Some(a) => session.apply(state, a, &plan, &mut lease),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meowlights_core::Layout;
+
+    #[test]
+    fn storage_rejects_a_null_playlist_pin_before_acquiring_a_lease() {
+        let bundle = Bundle {
+            map: Layout::parse(br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1}]}"#).unwrap(),
+            map_hash: String::new(),
+            clips: Vec::new(),
+            entries: None,
+        };
+        let pin = br#"{"ip":"127.0.0.1","uid":"fixture","code":"TEST","fw":"test","count":2,"playlist":null,"http_port":8001,"udp_port":8002}"#;
+        let error = online(&bundle, pin, None).unwrap_err();
+        assert!(error.to_string().contains("explicit playlist pin"));
     }
 }

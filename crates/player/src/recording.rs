@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 pub fn layout_fingerprint(map: &Layout) -> String {
     let mut hash = Sha256::new();
     hash.update(b"meowlights/layout\0\x01");
-    hash.update([if map.volume() { 3 } else { 2 }]);
+    hash.update([map.dimensions()]);
     hash.update((map.sites().len() as u32).to_le_bytes());
     hash.update((map.leds() as u32).to_le_bytes());
     for site in map.sites() {

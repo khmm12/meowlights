@@ -120,7 +120,7 @@ pub(super) fn load(settings: &Settings) -> Result<Vec<Output>> {
         o.deck
             .device
             .as_deref()
-            .map(|pin| (pin, o.deck.target.map.leds()))
+            .map(|pin| (pin, o.deck.target.leds()))
     }))?;
     Ok(outputs)
 }
@@ -189,7 +189,7 @@ impl Track {
         let deck = Arc::new(Deck {
             sync: clock,
             follow: follow_playlist.then_some(meowlights_config::Follow::Playlist),
-            target,
+            target: crate::sessions::OutputTarget::Mapped { target, geometry },
             approved,
             device,
             instance: auth::random()?,
@@ -197,7 +197,6 @@ impl Track {
         Ok(Output {
             id,
             sync,
-            geometry,
             deck,
             player: Mutex::new(Player::default()),
         })

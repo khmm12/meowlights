@@ -48,7 +48,7 @@ fn file_approval_freezes_assets_but_never_publishes_them() -> Result<()> {
     assert_eq!(item["prefetch_frames"], 24);
     assert!(item.get("wire_sha256").is_none());
     let prepared = &service.outputs[0].deck.approved[item["revision"].as_str().unwrap()];
-    let map = &service.outputs[0].deck.target.map;
+    let map = &service.outputs[0].deck.target.renderable()?.map;
     let mut frame = vec![0; map.leds() * 4];
     prepared
         .snapshot

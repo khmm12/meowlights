@@ -34,6 +34,18 @@ impl std::fmt::Display for Expired {
     }
 }
 impl std::error::Error for Expired {}
+#[derive(Debug)]
+pub(super) struct HttpStatus {
+    pub(super) status: u16,
+    path: String,
+}
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: HTTP {}", self.path, self.status)
+    }
+}
+impl std::error::Error for HttpStatus {}
+
 // Keep transport errors distinguishable without exposing URLs, headers or bodies.
 #[derive(Debug)]
 struct Transient(String);
@@ -140,7 +152,13 @@ impl Http {
                 r.status()
             ))));
         }
-        ensure!(r.status() == 200, "{path}: HTTP {}", r.status());
+        ensure!(
+            r.status() == 200,
+            HttpStatus {
+                status: r.status().as_u16(),
+                path: path.to_owned(),
+            }
+        );
         let limit = if path == "gestalt" { 64 << 10 } else { 4 << 20 };
         let bytes = r
             .body_mut()
@@ -329,20 +347,14 @@ impl<'a> Control<'a> {
         self.write("led/rt/frame", frame)?;
         Ok(())
     }
-    fn playlist(&mut self) -> Result<Value> {
-        let p = self.get("playlist")?;
-        ensure!(
-            p["unique_id"] == self.target.playlist
-                && p["entries"].as_array().is_some_and(|e| !e.is_empty()),
-            "fallback playlist mismatch"
-        );
-        Ok(p["entries"].clone())
+    fn playlist(&mut self) -> Result<Playlist> {
+        Playlist::parse(self.get("playlist")?, self.target.playlist.as_deref())
     }
     pub fn preflight(&mut self, map: &Layout, stop: &AtomicBool) -> Result<Fallback> {
         self.verify_preflight(map, stop, RtOwnership::Takeover)?;
-        let entries = self.playlist()?;
+        let playlist = self.playlist()?;
         let current = self.get("playlist/current")?;
-        let prior = Fallback::new(entries, &current)?;
+        let prior = Fallback::new(playlist, &current)?;
         check_cancelled(stop)?;
         self.require("playlist")?;
         check_cancelled(stop)?;
@@ -407,7 +419,7 @@ impl<'a> Control<'a> {
             }
             let live = Layout::parse(&serde_json::to_vec(&self.get("led/layout/full")?)?)?;
             ensure!(
-                live.volume() == map.volume() && live.physical_points().eq(map.physical_points()),
+                live.surface() == map.surface() && live.physical_points().eq(map.physical_points()),
                 "ordered layout mismatch"
             );
         }
@@ -416,10 +428,7 @@ impl<'a> Control<'a> {
     pub fn release(&mut self, prior: &Fallback) -> Result<()> {
         self.identity()?;
         self.require("rt")?;
-        ensure!(
-            self.playlist()? == prior.entries,
-            "fallback entries changed"
-        );
+        prior.playlist.confirm(&self.playlist()?)?;
         self.require("rt")?;
         self.set("playlist")?;
         // Staying in RT is not a successful handoff or a manual override.
@@ -429,10 +438,7 @@ impl<'a> Control<'a> {
             return Err(Yield::Override(after).into());
         }
         if !prior.selected(&self.get("playlist/current")?)? {
-            ensure!(
-                self.playlist()? == prior.entries,
-                "fallback entries changed"
-            );
+            prior.playlist.confirm(&self.playlist()?)?;
             self.require("playlist")?;
             self.write(
                 "playlist/current",
@@ -464,13 +470,54 @@ fn parse_mode(response: &Value) -> Result<String> {
         .to_owned())
 }
 
+struct Playlist {
+    uid: String,
+    entries: Vec<Value>,
+}
+impl Playlist {
+    fn parse(mut response: Value, pinned: Option<&str>) -> Result<Self> {
+        fn valid_id(id: &Value) -> Option<&str> {
+            id.as_str().filter(|s| {
+                s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control)
+            })
+        }
+
+        let uid = match pinned {
+            Some(uid) if response["unique_id"] == uid => uid,
+            Some(_) => anyhow::bail!("fallback playlist mismatch"),
+            None => valid_id(&response["unique_id"]).context("missing fallback playlist ID")?,
+        }
+        .to_owned();
+        let Value::Array(entries) = response["entries"].take() else {
+            anyhow::bail!("fallback playlist mismatch: expected a nonempty entries array");
+        };
+        ensure!(
+            !entries.is_empty(),
+            "fallback playlist mismatch: empty entries array"
+        );
+        // An explicitly pinned playlist retains its old validation and exact UUID check.
+        // Without a pin, only a fully identifiable live playlist is safe to take over.
+        ensure!(
+            pinned.is_some() || entries.iter().all(|e| valid_id(&e["unique_id"]).is_some()),
+            "invalid fallback playlist entry ID"
+        );
+        Ok(Self { uid, entries })
+    }
+
+    fn confirm(&self, live: &Self) -> Result<()> {
+        ensure!(self.uid == live.uid, "fallback playlist UUID changed");
+        ensure!(self.entries == live.entries, "fallback entries changed");
+        Ok(())
+    }
+}
+
 // A numeric selection is only meaningful in its original ordered playlist.
 pub(super) struct Fallback {
-    entries: Value,
+    playlist: Playlist,
     id: usize,
 }
 impl Fallback {
-    fn index(entries: &Value, current: &Value) -> Result<usize> {
+    fn index(entries: &[Value], current: &Value) -> Result<usize> {
         let id = current["id"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -480,17 +527,17 @@ impl Fallback {
             .filter(|s| !s.trim().is_empty())
             .context("missing playlist selection")?;
         ensure!(
-            entries[id]["unique_id"] == uid,
+            entries.get(id).is_some_and(|e| e["unique_id"] == uid),
             "unknown playlist selection"
         );
         Ok(id)
     }
-    fn new(entries: Value, current: &Value) -> Result<Self> {
-        let id = Self::index(&entries, current)?;
-        Ok(Self { entries, id })
+    fn new(playlist: Playlist, current: &Value) -> Result<Self> {
+        let id = Self::index(&playlist.entries, current)?;
+        Ok(Self { playlist, id })
     }
     fn selected(&self, current: &Value) -> Result<bool> {
-        Ok(Self::index(&self.entries, current)? == self.id)
+        Ok(Self::index(&self.playlist.entries, current)? == self.id)
     }
 }
 
@@ -519,13 +566,42 @@ mod tests {
 
     #[test]
     fn selection_is_bound_to_the_entry_not_just_the_movie() {
-        let entries = json!([{"unique_id":"a"}, {"unique_id":"a"}]);
+        let response =
+            json!({"unique_id":"list", "entries":[{"unique_id":"a"}, {"unique_id":"a"}]});
         let selected = json!({"id":1,"unique_id":"a"});
-        let fallback = Fallback::new(entries.clone(), &selected).unwrap();
+        let fallback =
+            Fallback::new(Playlist::parse(response.clone(), None).unwrap(), &selected).unwrap();
         assert!(fallback.selected(&selected).unwrap());
         assert!(!fallback.selected(&json!({"id":0,"unique_id":"a"})).unwrap());
         assert!(fallback.selected(&json!({"id":2,"unique_id":"a"})).is_err());
         assert!(fallback.selected(&json!({"id":0})).is_err());
-        assert!(Fallback::new(entries, &json!({"id":1,"unique_id":"b"})).is_err());
+        assert!(
+            Fallback::new(
+                Playlist::parse(response, None).unwrap(),
+                &json!({"id":1,"unique_id":"b"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unpinned_takeover_requires_an_identifiable_playlist_and_every_entry_id() {
+        for invalid in [
+            json!({"entries":[{"unique_id":"movie"}]}),
+            json!({"unique_id":" ", "entries":[{"unique_id":"movie"}]}),
+            json!({"unique_id":"list"}),
+            json!({"unique_id":"list", "entries":[]}),
+            json!({"unique_id":"list", "entries":{"unique_id":"movie"}}),
+            json!({"unique_id":"list", "entries":[{"unique_id":"movie"},{}]}),
+            json!({"unique_id":"list", "entries":[{"unique_id":"movie"},{"unique_id":" "}]}),
+            json!({"unique_id":"list", "entries":[{"unique_id":42}]}),
+        ] {
+            assert!(Playlist::parse(invalid, None).is_err());
+        }
+        let response = json!({"unique_id":"List", "entries":[{"unique_id":"movie"}]});
+        for mismatch in ["list", "List ", "other"] {
+            assert!(Playlist::parse(response.clone(), Some(mismatch)).is_err());
+        }
+        assert!(Playlist::parse(response, Some("List")).is_ok());
     }
 }

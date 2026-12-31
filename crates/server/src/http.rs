@@ -86,7 +86,16 @@ impl Service {
                 .map_err(conflict)?,
             "status" if target.is_none() => self.status(role),
             "status" => self.output(target).ok_or(Code::NOT_FOUND)?.status(role),
-            "geometry" => return Ok(self.output(target).ok_or(Code::NOT_FOUND)?.geometry.clone()),
+            "geometry" => {
+                return self
+                    .output(target)
+                    .ok_or(Code::NOT_FOUND)?
+                    .deck
+                    .target
+                    .geometry()
+                    .map(<[u8]>::to_vec)
+                    .ok_or(Code::CONFLICT);
+            }
             "list" => json!({"ok":true,"revisions":library.revisions().map_err(invalid)?}),
             "pull" => {
                 let Pull { revision } = parse(body)?;

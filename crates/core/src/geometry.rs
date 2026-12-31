@@ -15,12 +15,51 @@ struct Capture {
     coordinates: Vec<Coord>,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+#[repr(u8)]
+pub enum Surface {
+    Linear = 1,
+    Plane = 2,
+    Volume = 3,
+}
+
 pub struct Layout {
-    pub(crate) volume: bool,
+    pub(crate) surface: Surface,
     pub(crate) sites: Vec<[f32; 4]>,
     pub(crate) wire: Vec<usize>,
 }
 impl Layout {
+    pub fn surface(&self) -> &'static str {
+        match self.surface {
+            Surface::Linear => "linear",
+            Surface::Plane => "2d",
+            Surface::Volume => "3d",
+        }
+    }
+    pub fn dimensions(&self) -> u8 {
+        self.surface as u8
+    }
+
+    /// The factory ramp encodes address order, not measured XYZ positions.
+    /// A horizontal strip preserves U and never pretends to know the curtain's folds.
+    fn linear(points: &[Coord]) -> Result<Self> {
+        ensure!(
+            points.windows(2).all(|p| p[0].x < p[1].x),
+            "invalid factory wire order"
+        );
+        let count = points.len();
+        let sites = (0..count)
+            .map(|i| {
+                let u = i as f32 / (count - 1) as f32;
+                [2. * u - 1., 0.5, 0., u]
+            })
+            .collect();
+        Ok(Self {
+            surface: Surface::Linear,
+            sites,
+            wire: (0..count).collect(),
+        })
+    }
     /// Retain the input values and LED order. Never forward unrelated profile fields.
     pub fn geometry_only(json: &[u8]) -> Result<Vec<u8>> {
         let capture: Capture = serde_json::from_slice(json)?;
@@ -29,14 +68,16 @@ impl Layout {
     pub fn parse(json: &[u8]) -> Result<Self> {
         let c: Capture = serde_json::from_slice(json)?;
         ensure!(
-            !c.synthesized && matches!(c.source.as_str(), "2d" | "3d"),
-            "expected camera-style 2d or 3d map"
-        );
-        let volume = c.source == "3d";
-        ensure!(
             (2..=65536).contains(&c.coordinates.len()),
             "invalid address count"
         );
+        let surface = match (c.source.as_str(), c.synthesized) {
+            ("linear", true) => return Self::linear(&c.coordinates),
+            ("2d", false) => Surface::Plane,
+            ("3d", false) => Surface::Volume,
+            _ => anyhow::bail!("expected camera-style 2d or 3d map or factory linear layout"),
+        };
+        let volume = surface == Surface::Volume;
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         let mut raw = Vec::new();
@@ -95,7 +136,7 @@ impl Layout {
         Ok(Self {
             sites,
             wire,
-            volume,
+            surface,
         })
     }
     pub(crate) fn pack(&self, colors: &[u8], wire: &mut [u8]) {
@@ -115,6 +156,22 @@ mod tests {
         let mut b = [0; 12];
         m.pack(&[1, 2, 3, 4, 5, 6, 7, 8], &mut b);
         assert_eq!(b, [8, 5, 6, 7, 4, 1, 2, 3, 8, 5, 6, 7]);
+    }
+    #[test]
+    fn factory_line_is_not_a_camera_map() {
+        let data = br#"{"source":"linear","synthesized":true,"coordinates":[{"x":-1,"y":0},{"x":0,"y":0.5},{"x":1,"y":1}]}"#;
+        let line = Layout::parse(data).unwrap();
+        assert_eq!(
+            line.sites(),
+            &[[-1., 0.5, 0., 0.], [0., 0.5, 0., 0.5], [1., 0.5, 0., 1.]]
+        );
+        assert_eq!(line.wire(), &[0, 1, 2]);
+        for src in ["2d", "3d", "unknown"] {
+            let invalid = std::str::from_utf8(data).unwrap().replace("linear", src);
+            assert!(Layout::parse(invalid.as_bytes()).is_err());
+        }
+        let reversed = std::str::from_utf8(data).unwrap().replace("-1,", "2,");
+        assert!(Layout::parse(reversed.as_bytes()).is_err());
     }
     #[test]
     fn bad_map() {

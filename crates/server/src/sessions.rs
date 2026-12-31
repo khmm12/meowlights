@@ -39,8 +39,43 @@ pub(crate) struct Counters {
     pub render_errors: AtomicU64,
 }
 
+/// Control and LED count do not require a renderable surface. Never substitute
+/// demo coordinates for a live controller that did not supply a layout.
+pub(crate) enum OutputTarget {
+    BridgeOnly(usize),
+    Mapped { target: Target, geometry: Vec<u8> },
+}
+impl OutputTarget {
+    pub fn leds(&self) -> usize {
+        match self {
+            Self::BridgeOnly(n) => *n,
+            Self::Mapped { target, .. } => target.map.leds(),
+        }
+    }
+    pub fn renderable(&self) -> Result<&Target> {
+        match self {
+            Self::BridgeOnly(_) => {
+                anyhow::bail!("bridge only: capture a layout before assigning playback")
+            }
+            Self::Mapped { target, .. } => Ok(target),
+        }
+    }
+    pub fn geometry(&self) -> Option<&[u8]> {
+        match self {
+            Self::BridgeOnly(_) => None,
+            Self::Mapped { geometry, .. } => Some(geometry),
+        }
+    }
+    pub fn info(&self) -> Value {
+        match self {
+            Self::BridgeOnly(n) => json!({"leds":n,"surface":"unmapped","simulated":false}),
+            Self::Mapped { target, .. } => target.info.clone(),
+        }
+    }
+}
+
 pub(crate) struct Deck {
-    pub target: Target,
+    pub target: OutputTarget,
     pub follow: Option<meowlights_config::Follow>,
     pub device: Option<Vec<u8>>,
     pub approved: BTreeMap<String, Prepared>,
@@ -85,7 +120,7 @@ impl Playback {
         bridge: &Arc<Bridge>,
     ) -> Result<()> {
         let program = &deck.approved[&self.revision];
-        let map = &deck.target.map;
+        let map = &deck.target.renderable()?.map;
         let candidate = random_seed()?;
         // Reserve before priming, but do not start a sync epoch before preflight.
         let shared = deck.sync.as_ref().map(|t| t.reserve_seed(candidate));
@@ -201,9 +236,9 @@ impl Player {
         ensure!(!self.closed, "closed player");
         self.reap_manual();
         if !self.holds_controller() && self.active.is_none() {
-            self.adopt(Controller::acquire(
+            self.adopt(Controller::acquire_count(
                 deck.device.as_deref().context("missing pin")?,
-                &deck.target.map,
+                deck.target.leds(),
             )?);
         }
         Ok(())

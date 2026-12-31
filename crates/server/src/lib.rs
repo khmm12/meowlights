@@ -63,7 +63,6 @@ struct Service {
 struct Output {
     id: Option<String>,
     sync: Option<String>,
-    geometry: Vec<u8>,
     deck: Arc<Deck>,
     player: Mutex<Player>,
 }
@@ -87,7 +86,7 @@ impl Output {
         status["role"] = json!(role);
         status["instance"] = json!(self.deck.instance);
         status["live"] = json!(self.deck.device.is_some());
-        status["target"] = self.deck.target.info.clone();
+        status["target"] = self.deck.target.info();
         status["approved"] = json!(
             self.deck
                 .approved
@@ -163,7 +162,7 @@ impl Service {
             owners.push((
                 output,
                 revision,
-                Controller::acquire(pin, &deck.target.map)?,
+                Controller::acquire_count(pin, deck.target.leds())?,
             ));
         }
         for (output, revision, owner) in owners {

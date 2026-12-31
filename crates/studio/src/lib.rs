@@ -49,7 +49,7 @@ fn parse_map(bytes: &[u8], simulated: bool) -> Result<(Layout, Value)> {
     let report = json!({
         "ok":true, "map_sha256":digest(bytes),
         "simulated":simulated,
-        "surface":if layout.volume(){"3d"}else{"2d"},
+        "surface":layout.surface(),
         "leds":layout.leds(), "sites":layout.sites().len()
     });
     Ok((layout, report))

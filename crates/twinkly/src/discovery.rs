@@ -3,7 +3,7 @@ mod udp;
 
 use crate::{
     Target,
-    control::{Control, Http},
+    control::{Control, Http, HttpStatus},
     lease::Lease,
 };
 use anyhow::{Context, Result, ensure};
@@ -141,9 +141,10 @@ pub fn select<'a>(items: &'a [Candidate], selector: &str) -> Result<&'a Candidat
     Ok(item)
 }
 
-/// Capture a pin and geometry without changing controller mode, playlist or layout.
+/// Capture a pin and optional geometry without reading the playlist or changing
+/// controller mode or layout.
 /// Login invalidates any session outside the protected local controller lease.
-pub fn capture(candidate: &Candidate, options: &Options) -> Result<(Vec<u8>, Vec<u8>)> {
+pub fn capture(candidate: &Candidate, options: &Options) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     options.validate()?;
     ensure!(
         options.address.is_none_or(|ip| ip == candidate.ip)
@@ -166,13 +167,13 @@ pub fn capture(candidate: &Candidate, options: &Options) -> Result<(Vec<u8>, Vec
         code: candidate.code.clone(),
         count: candidate.count,
         fw: String::new(),
-        playlist: String::new(),
+        playlist: None,
         http_port: options.http_port(),
         udp_port: options.fixture.map(|(_, _, stream)| stream),
     };
     let token = AtomicU64::new(0);
     let mut auth = Default::default();
-    let (fw, fallback, geometry) = {
+    let (fw, geometry) = {
         let mut control = Control::new(&pin, &token, &mut auth);
         control.identity()?;
         // Unlike playback or uploads, this doesn't clear a pending plan.
@@ -180,41 +181,55 @@ pub fn capture(candidate: &Candidate, options: &Options) -> Result<(Vec<u8>, Vec
         control.login()?;
         let firmware = control.get_once("fw/version")?;
         let fw = text(&firmware["version"], 128).context("missing controller firmware version")?;
-        let playlist = control.get_once("playlist")?;
-        let fallback = text(&playlist["unique_id"], 128).context("missing fallback playlist ID")?;
-        ensure!(
-            playlist["entries"]
-                .as_array()
-                .is_some_and(|entries| !entries.is_empty()
-                    && entries
-                        .iter()
-                        .all(|entry| text(&entry["unique_id"], 128).is_some())),
-            "controller needs a saved, nonempty fallback playlist"
-        );
         let saved = saved_geometry(&control, pin.count)?;
         ensure!(
             saved == saved_geometry(&control, pin.count)?,
             "saved controller layout changed during capture"
         );
-        (fw.to_owned(), fallback.to_owned(), saved)
+        let geometry = match saved {
+            SavedGeometry::Present(map) => Some(map),
+            SavedGeometry::NotFound | SavedGeometry::Empty => None,
+        };
+        (fw.to_owned(), geometry)
     };
     pin.fw = fw;
-    pin.playlist = fallback;
     let pin = serde_json::to_vec(&pin)?;
     Target::parse(&pin, candidate.count)?;
     Ok((pin, geometry))
 }
 
-fn saved_geometry(control: &Control<'_>, count: usize) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(&control.get_once("led/layout/full")?)?;
+#[derive(PartialEq)]
+enum SavedGeometry {
+    Present(Vec<u8>),
+    NotFound,
+    Empty,
+}
+
+fn saved_geometry(control: &Control<'_>, count: usize) -> Result<SavedGeometry> {
+    let response = match control.get_once("led/layout/full") {
+        Err(e)
+            if e.downcast_ref::<HttpStatus>()
+                .is_some_and(|e| e.status == 404) =>
+        {
+            return Ok(SavedGeometry::NotFound);
+        }
+        response => response?,
+    };
+    if response["coordinates"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+    {
+        return Ok(SavedGeometry::Empty);
+    }
+    let bytes = serde_json::to_vec(&response)?;
     let saved = Layout::geometry_only(&bytes)
         .map_err(|_| anyhow::anyhow!("invalid saved controller geometry"))?;
-    let layout = Layout::parse(&saved).context("controller needs a valid saved 2D or 3D layout")?;
+    let layout = Layout::parse(&saved).context("expected a valid saved linear, 2D or 3D layout")?;
     ensure!(
         layout.leds() == count,
         "saved layout LED count differs from controller identity"
     );
-    Ok(saved)
+    Ok(SavedGeometry::Present(saved))
 }
 
 #[cfg(test)]

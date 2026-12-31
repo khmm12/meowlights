@@ -181,7 +181,10 @@ impl Client {
         for item in items {
             let id = item["id"].as_str().context("missing target ID")?;
             ensure!(ids.insert(id), "duplicate target ID");
-            targets.push(self.geometry(Some(id), item)?);
+            // Bridge-only outputs are visible in player_status, not authoring targets.
+            if item["target"]["surface"] != "unmapped" {
+                targets.push(self.geometry(Some(id), item)?);
+            }
         }
         Ok((role, targets, management))
     }

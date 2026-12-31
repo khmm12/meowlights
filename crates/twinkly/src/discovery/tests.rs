@@ -210,10 +210,17 @@ fn capture_uses_one_leased_session_and_requires_stable_saved_geometry() {
     let options = server.options();
     let candidates = discover(&options).unwrap();
     let (pin, geometry) = capture(&candidates[0], &options).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pin)
+            .unwrap()
+            .get("playlist"),
+        Some(&Value::Null)
+    );
     let pin = Target::parse(&pin, 2).unwrap();
     assert_eq!(pin.uid, UID);
     assert_eq!(pin.fw, "test");
-    assert_eq!(pin.playlist, "list");
+    assert!(pin.playlist.is_none());
+    let geometry = geometry.expect("stable saved map");
     assert_eq!(pin.http_port, Some(server.port));
     assert_eq!(pin.udp_port, Some(6000));
     assert_eq!(Layout::parse(&geometry).unwrap().leds(), 2);
@@ -231,7 +238,6 @@ fn capture_uses_one_leased_session_and_requires_stable_saved_geometry() {
             "POST /xled/v1/login",
             "POST /xled/v1/verify",
             "GET /xled/v1/fw/version",
-            "GET /xled/v1/playlist",
             "GET /xled/v1/led/layout/full",
             "GET /xled/v1/led/layout/full",
         ]
@@ -246,6 +252,22 @@ fn capture_uses_one_leased_session_and_requires_stable_saved_geometry() {
     );
     assert_eq!(busy.requests(), ["GET /xled/v1/gestalt"]);
     drop(lease);
+    let bytes = serde_json::to_vec(&pin).unwrap();
+    assert!(crate::Controller::acquire_count(&bytes, 3).is_err());
+    let mut lease = crate::Controller::acquire_count(&bytes, 2)
+        .unwrap()
+        .rebind_count(&bytes, 2)
+        .unwrap();
+    assert!(crate::Controller::acquire_count(&bytes, 2).is_err());
+    let wrong_map = Layout::parse(br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1},{"x":2,"y":2}]}"#).unwrap();
+    let requests = server.requests();
+    let error = lease
+        .connect()
+        .stream(&wrong_map, &[0; 8], &AtomicBool::new(false), |_| Ok(()))
+        .unwrap_err();
+    assert!(error.to_string().contains("layout LED count"));
+    assert_eq!(server.requests(), requests);
+    drop(lease);
     let changed = Fixture::start(Case::Stable);
     let mut candidate = candidates[0].clone();
     candidate.uid = "no-longer-this-device".into();
@@ -256,10 +278,37 @@ fn capture_uses_one_leased_session_and_requires_stable_saved_geometry() {
             .contains("identity")
     );
     assert_eq!(changed.requests(), ["GET /xled/v1/gestalt"]);
+    for (case, surface) in [
+        (Case::NoLayout, None),
+        (Case::EmptyLayout, None),
+        (Case::Linear, Some("linear")),
+    ] {
+        let server = Fixture::start(case);
+        let options = server.options();
+        let candidate = &discover(&options).unwrap()[0];
+        let (_, map) = capture(candidate, &options).unwrap();
+        let map = map.as_deref().map(Layout::parse).transpose().unwrap();
+        assert_eq!(map.as_ref().map(Layout::surface), surface);
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "GET /xled/v1/led/layout/full")
+                .count(),
+            2
+        );
+        assert!(requests.iter().all(|r| !r.contains("/playlist")));
+    }
     for (case, expected) in [
         (Case::Remap, "layout changed"),
         (Case::Expired, "session expired"),
-        (Case::NoPlaylist, "nonempty fallback"),
+        (Case::LayoutExpired, "session expired"),
+        (Case::LayoutServerError, "HTTP 503"),
+        (Case::MixedAbsentLayout, "layout changed"),
+        (Case::LayoutDisappears, "layout changed"),
+        (Case::LayoutAppears, "layout changed"),
+        (Case::LayoutCountChanges, "LED count differs"),
+        (Case::MalformedLayout, "invalid saved controller geometry"),
         (Case::Synthetic, "valid saved"),
         (Case::NoFirmware, "firmware version"),
     ] {
@@ -284,10 +333,108 @@ enum Case {
     Rgb,
     Remap,
     Expired,
-    NoPlaylist,
+    LayoutExpired,
+    LayoutServerError,
+    NoLayout,
+    EmptyLayout,
+    LayoutDisappears,
+    LayoutAppears,
+    MixedAbsentLayout,
+    LayoutCountChanges,
+    MalformedLayout,
+    Linear,
     Synthetic,
     NoFirmware,
     Redirect(u16),
+    Playback(Playback),
+}
+
+#[derive(Clone, Copy)]
+enum Playback {
+    Restore,
+    Replaced,
+    Reordered,
+    ReplacedAfterSwitch,
+    Override,
+    ExternalRt,
+}
+
+#[test]
+fn takeover_restores_only_the_observed_playlist_and_follow_rt_never_reads_it() {
+    let map = Layout::parse(
+        br#"{"source":"2d","synthesized":false,"coordinates":[{"x":0,"y":0},{"x":1,"y":1}]}"#,
+    )
+    .unwrap();
+    for (playback, expected, mode_writes, selection_writes) in [
+        (Playback::Restore, None, 2, 1),
+        (Playback::Replaced, Some("UUID changed"), 1, 0),
+        (Playback::Reordered, Some("entries changed"), 1, 0),
+        (Playback::ReplacedAfterSwitch, Some("UUID changed"), 2, 0),
+        (Playback::Override, Some("yielded"), 1, 0),
+        (Playback::ExternalRt, None, 0, 0),
+    ] {
+        let server = Fixture::start(Case::Playback(playback));
+        let pin = Target {
+            ip: LOOPBACK,
+            uid: UID.into(),
+            code: "TEST".into(),
+            fw: "test".into(),
+            playlist: None,
+            count: 2,
+            http_port: Some(server.port),
+            udp_port: Some(6000),
+        };
+        let token = AtomicU64::new(0);
+        let mut session = Default::default();
+        let mut control = Control::new(&pin, &token, &mut session);
+        let stop = AtomicBool::new(false);
+        if matches!(playback, Playback::ExternalRt) {
+            control
+                .start_follow_rt(&map, &stop, |control| control.first(&[0; 8]))
+                .unwrap();
+            let requests = server.requests();
+            assert!(requests.iter().any(|r| r == "POST /xled/v1/led/rt/frame"));
+            assert!(requests.iter().all(|r| !r.contains("/playlist")));
+        } else {
+            let previous = control.preflight(&map, &stop).unwrap();
+            assert!(
+                server
+                    .requests()
+                    .iter()
+                    .any(|r| r == "GET /xled/v1/playlist/current")
+            );
+            control.set("rt").unwrap();
+            let result = control.release(&previous);
+            if let Some(expected) = expected {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(expected), "{error:#}");
+            } else {
+                result.unwrap();
+            }
+        }
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "POST /xled/v1/led/mode")
+                .count(),
+            mode_writes
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "POST /xled/v1/playlist/current")
+                .count(),
+            selection_writes
+        );
+    }
+}
+
+struct FixtureState {
+    maps: usize,
+    mode: &'static str,
+    selected: usize,
+    playlist_reads: usize,
 }
 
 struct Fixture {
@@ -307,10 +454,19 @@ impl Fixture {
         let worker = thread::spawn({
             let (requests, done) = (requests.clone(), done.clone());
             move || {
-                let mut maps = 0;
+                let mut state = FixtureState {
+                    maps: 0,
+                    mode: if matches!(case, Case::Playback(Playback::ExternalRt)) {
+                        "rt"
+                    } else {
+                        "playlist"
+                    },
+                    selected: 1,
+                    playlist_reads: 0,
+                };
                 while !done.load(Ordering::Acquire) {
                     match server.accept() {
-                        Ok((socket, _)) => respond(socket, case, &requests, &mut maps),
+                        Ok((socket, _)) => respond(socket, case, &requests, &mut state),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2))
                         }
@@ -350,7 +506,12 @@ impl Drop for Fixture {
     }
 }
 
-fn respond(mut socket: TcpStream, case: Case, requests: &Mutex<Vec<String>>, maps: &mut usize) {
+fn respond(
+    mut socket: TcpStream,
+    case: Case,
+    requests: &Mutex<Vec<String>>,
+    state: &mut FixtureState,
+) {
     // macOS can inherit nonblocking mode from the fixture listener.
     socket.set_nonblocking(false).unwrap();
     socket
@@ -388,6 +549,53 @@ fn respond(mut socket: TcpStream, case: Case, requests: &Mutex<Vec<String>>, map
     request.read_exact(&mut body).unwrap();
     const AUTH: &str = "AAAAAAAAAAE=";
     let response = match route.as_str() {
+        "GET /xled/v1/led/mode" if matches!(case, Case::Playback(_)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            json!({"mode":state.mode})
+        }
+        "POST /xled/v1/led/mode" if matches!(case, Case::Playback(_)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            state.mode = match serde_json::from_slice::<Value>(&body).unwrap()["mode"].as_str().unwrap() {
+                "rt" if matches!(case, Case::Playback(Playback::Override)) => "off",
+                "rt" => "rt",
+                "playlist" => {
+                    state.selected = 0;
+                    "playlist"
+                }
+                unexpected => panic!("unexpected mode {unexpected}"),
+            };
+            json!({"code":1000})
+        }
+        "POST /xled/v1/led/rt/frame" if matches!(case, Case::Playback(Playback::ExternalRt)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            assert_eq!(body, [0; 8]);
+            json!({"code":1000})
+        }
+        "GET /xled/v1/playlist" if matches!(case, Case::Playback(p) if !matches!(p, Playback::ExternalRt)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            state.playlist_reads += 1;
+            let uid = match case {
+                Case::Playback(Playback::Replaced) if state.playlist_reads == 2 => "replacement",
+                Case::Playback(Playback::ReplacedAfterSwitch) if state.playlist_reads == 3 => "replacement",
+                _ => "list",
+            };
+            let mut ids = ["a", "b"];
+            if matches!(case, Case::Playback(Playback::Reordered)) && state.playlist_reads == 2 {
+                ids.reverse();
+            }
+            json!({"unique_id":uid,"entries":ids.map(|id| json!({"unique_id":id}))})
+        }
+        "GET /xled/v1/playlist/current" if matches!(case, Case::Playback(p) if !matches!(p, Playback::ExternalRt)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            let uid = ["a", "b"][state.selected];
+            json!({"id":state.selected,"unique_id":uid})
+        }
+        "POST /xled/v1/playlist/current" if matches!(case, Case::Playback(Playback::Restore)) => {
+            assert_eq!(token.as_deref(), Some(AUTH));
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["id"], 1);
+            state.selected = 1;
+            json!({"code":1000})
+        }
         "GET /xled/v1/gestalt" => {
             assert!(token.is_none());
             if let Case::Redirect(port) = case {
@@ -415,17 +623,33 @@ fn respond(mut socket: TcpStream, case: Case, requests: &Mutex<Vec<String>>, map
             }
             json!({"version": if matches!(case, Case::NoFirmware) {""} else {"test"},"code":1000})
         }
-        "GET /xled/v1/playlist" => {
-            assert_eq!(token.as_deref(), Some(AUTH));
-            let entries = if matches!(case, Case::NoPlaylist) { json!([]) } else { json!([{"unique_id":"movie"}]) };
-            json!({"unique_id":"list","entries":entries,"code":1000})
-        }
         "GET /xled/v1/led/layout/full" => {
             assert_eq!(token.as_deref(), Some(AUTH));
+            let maps = &mut state.maps;
             *maps += 1;
+            let status = match case {
+                Case::LayoutExpired => Some("401 Unauthorized"),
+                Case::LayoutServerError => Some("503 Service Unavailable"),
+                Case::NoLayout => Some("404 Not Found"),
+                Case::LayoutDisappears | Case::MixedAbsentLayout if *maps == 2 => Some("404 Not Found"),
+                _ => None,
+            };
+            if let Some(status) = status {
+                write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                return;
+            }
             let mut coordinates = vec![json!({"x":0,"y":0}), json!({"x":1,"y":1})];
             if matches!(case, Case::Remap) && *maps == 2 {coordinates.reverse();}
-            json!({"source":"2d","synthesized":matches!(case, Case::Synthetic),"coordinates":coordinates,"code":1000,"secret":"not geometry"})
+            if matches!(case, Case::LayoutCountChanges) && *maps == 2 {
+                coordinates.push(json!({"x":2,"y":2}));
+            }
+            if matches!(case, Case::EmptyLayout | Case::MixedAbsentLayout)
+                || matches!(case, Case::LayoutAppears) && *maps == 1 {
+                coordinates.clear();
+            }
+            let coordinates = if matches!(case, Case::MalformedLayout) { Value::Null } else { json!(coordinates) };
+            let source = if matches!(case, Case::Linear) { "linear" } else { "2d" };
+            json!({"source":source,"synthesized":matches!(case, Case::Synthetic | Case::Linear),"coordinates":coordinates,"code":1000,"secret":"not geometry"})
         }
         _ => panic!("unexpected method or resource: {route}"),
     }.to_string();
