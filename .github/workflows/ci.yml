@@ -116,6 +116,10 @@ jobs:
       - name: Verify all kits and run integration tests from the Linux archive
         if: env.WARM_ONLY != 'true'
         run: |
+          component="meowlights-$KIT_VERSION-home-assistant.zip"
+          git archive --format=zip -o "dist/$component" HEAD custom_components/meowlights ':!custom_components/meowlights/.gitignore'
+          python3 -m zipfile -t "dist/$component"
+          (cd dist && sha256sum "$component" >> SHA256SUMS)
           (cd dist && sha256sum --strict -c SHA256SUMS)
           python3 tests/package.py
           kit="meowlights-$KIT_VERSION-linux-x86_64"
