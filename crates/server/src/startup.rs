@@ -86,7 +86,9 @@ pub fn run_with_options(
     } else {
         None
     };
-    let service = Arc::new(Service::open(settings, shutdown.clone(), managed)?);
+    let mut service = Service::open(settings, shutdown.clone(), managed)?;
+    service.tls_listener = tls.is_some();
+    let service = Arc::new(service);
     let _advertisement = options
         .advertise
         .as_deref()

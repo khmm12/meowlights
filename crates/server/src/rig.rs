@@ -199,6 +199,7 @@ impl Track {
             sync,
             deck,
             player: Mutex::new(Player::default()),
+            light_write: Default::default(),
         })
     }
 }

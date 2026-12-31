@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
 pub enum Property {
     Details,
     Firmware,

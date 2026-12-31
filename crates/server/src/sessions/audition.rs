@@ -23,7 +23,16 @@ use std::{
 // error frees the slot; cancelling the overlay never stops the underlying show.
 struct Lease {
     grant: String,
+    uid: Option<String>,
     cancelled: AtomicBool,
+}
+impl Lease {
+    fn authorized(&self, state: &Path) -> bool {
+        match &self.uid {
+            Some(uid) => auth::light_access(state, &self.grant, uid),
+            None => auth::active(state, &self.grant),
+        }
+    }
 }
 struct Clip {
     lease: Arc<Lease>,
@@ -42,7 +51,7 @@ pub(super) struct Mailbox {
     ready: AtomicBool,
 }
 impl Mailbox {
-    fn reserve(&self, grant: String) -> Result<Arc<Lease>> {
+    fn reserve(&self, grant: String, uid: Option<String>) -> Result<Arc<Lease>> {
         let mut slot = self.slot.lock().unwrap();
         ensure!(
             !slot.closed && slot.lease.upgrade().is_none(),
@@ -50,6 +59,7 @@ impl Mailbox {
         );
         let lease = Arc::new(Lease {
             grant,
+            uid,
             cancelled: AtomicBool::new(false),
         });
         slot.lease = Arc::downgrade(&lease);
@@ -61,7 +71,7 @@ impl Mailbox {
     pub(super) fn monitor(&self, state: &Path) {
         let lease = self.slot.lock().unwrap().lease.upgrade();
         if let Some(lease) = lease
-            && !auth::active(state, &lease.grant)
+            && !lease.authorized(state)
         {
             lease.cancelled.store(true, Release);
         }
@@ -141,7 +151,7 @@ fn no_success_until_a_frame_was_sent() -> Result<()> {
         let mailbox = Mailbox::default();
         let mut pump = mailbox.receiver();
         let (tx, rx) = mpsc::sync_channel(1);
-        let lease = mailbox.reserve("test".into())?;
+        let lease = mailbox.reserve("test".into(), None)?;
         mailbox.publish(Clip {
             lease,
             cycle: show.compile(&map, 4)?,
@@ -158,7 +168,7 @@ fn no_success_until_a_frame_was_sent() -> Result<()> {
         }
         drop(pump);
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-        assert!(mailbox.reserve("late".into()).is_err());
+        assert!(mailbox.reserve("late".into(), None).is_err());
     }
     Ok(())
 }
@@ -186,6 +196,7 @@ impl Output {
         &self,
         mut request: PlayEffects,
         grant: String,
+        uid: Option<String>,
         state: &Path,
         shutdown: &AtomicBool,
     ) -> Result<Value> {
@@ -211,7 +222,7 @@ impl Output {
             cues.push((cue.effect.as_str(), cue.seconds, seed));
         }
         let playback = self.player.lock().unwrap().playing(&request.session)?;
-        let lease = playback.audition.reserve(grant)?;
+        let lease = playback.audition.reserve(grant, uid)?;
         let program = &self.deck.approved[&playback.revision];
         let map = &self.deck.target.renderable()?.map;
         let bytes = u64::from(seconds) * u64::from(program.fps) * map.leds() as u64 * 4;
@@ -226,7 +237,6 @@ impl Output {
                 || shutdown.load(Acquire)
                 || Instant::now() >= deadline
         })?;
-        ensure!(auth::active(state, &lease.grant), "operator revoked");
         let player = self.player.lock().unwrap();
         ensure!(
             !shutdown.load(Acquire)
@@ -235,6 +245,7 @@ impl Output {
             "session ended"
         );
         let (tx, rx) = mpsc::sync_channel(1);
+        ensure!(lease.authorized(state), "cue grant revoked or out of scope");
         playback.audition.publish(Clip {
             lease: lease.clone(),
             cycle,

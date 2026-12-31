@@ -1,0 +1,98 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Подключение к MeowLights",
+        "description": "Вставьте приглашение с TLS и ролью lights для нужных гирлянд. Передавайте приглашение только по доверенному каналу.",
+        "data": {"invitation": "Приглашение в формате JSON"}
+      },
+      "reauth_confirm": {
+        "title": "Повторное подключение к MeowLights",
+        "description": "Вставьте новое приглашение с ролью lights от того же сервера MeowLights.",
+        "data": {"invitation": "Приглашение в формате JSON"}
+      },
+      "reconfigure": {
+        "title": "Настройки подключения к MeowLights",
+        "description": "Вставьте новое приглашение от того же сервера, чтобы обновить адрес, сертификат или доступ к гирляндам.",
+        "data": {"invitation": "Приглашение в формате JSON"}
+      }
+    },
+    "error": {
+      "invalid_invitation": "Введите приглашение целиком, в формате JSON и с действительным сертификатом TLS.",
+      "invalid_auth": "Сервер отклонил приглашение или ключ доступа. Создайте новое приглашение с ролью lights.",
+      "certificate_changed": "Сертификат сервера не совпадает с сертификатом в приглашении.",
+      "cannot_connect": "Не удалось подключиться к серверу MeowLights.",
+      "forbidden": "Сервер отказал в доступе. Требуется приглашение с ролью lights.",
+      "conflict": "Сервер отклонил приглашение. Создайте новое приглашение с ролью lights.",
+      "invalid_command": "Сервер отклонил запрос на подключение.",
+      "timeout": "Сервер MeowLights не ответил вовремя.",
+      "unavailable": "Сервер MeowLights временно недоступен.",
+      "unexpected_response": "Неожиданный ответ сервера MeowLights. Проверьте, поддерживает ли он API управления светом."
+    },
+    "abort": {
+      "already_configured": "Этот сервер MeowLights уже настроен.",
+      "already_in_progress": "Настройка этого сервера уже выполняется.",
+      "unique_id_mismatch": "Приглашение выдано другим сервером MeowLights.",
+      "reauth_successful": "Соединение с MeowLights восстановлено.",
+      "reconfigure_successful": "Настройки подключения к MeowLights обновлены."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "player_state": {
+        "name": "Состояние плеера",
+        "state": {"idle": "Ожидание", "playing": "Воспроизведение", "starting": "Запуск", "stopping": "Остановка", "failed": "Сбой"},
+        "state_attributes": {
+          "mode": {"name": "Режим контроллера"},
+          "surface": {"name": "Поверхность"},
+          "can_show": {"name": "Шоу доступно"},
+          "session": {"name": "Сеанс воспроизведения"},
+          "frames": {"name": "Отправлено кадров"},
+          "effects_busy": {"name": "Занято временными эффектами"},
+          "playable_effects": {"name": "Доступные эффекты"},
+          "observed_at": {"name": "Время последнего чтения контроллера (Unix)"}
+        }
+      }
+    },
+    "select": {
+      "power_on_mode": {
+        "name": "Режим при включении",
+        "state": {"effect": "Встроенный эффект", "color": "Постоянный цвет", "rt": "Шоу MeowLights"}
+      }
+    }
+  },
+  "services": {
+    "play_effects": {
+      "name": "Воспроизвести временные эффекты",
+      "description": "Проигрывает список эффектов в уже запущенном шоу, не меняя плейлист. Возвращает использованные значения seed.",
+      "fields": {
+        "effects": {
+          "name": "Список эффектов",
+          "description": "От 1 до 16 эффектов, суммарно до 120 секунд. Для каждого укажите точное имя эффекта и длительность в секундах. Если seed не указан, он будет сгенерирован."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "invalid_invitation": {"message": "Сохранённый ключ MeowLights недействителен. Введите новое приглашение."},
+    "invalid_auth": {"message": "Сервер отклонил ключ MeowLights. Подключитесь с новым приглашением с ролью lights."},
+    "certificate_changed": {"message": "Сертификат TLS сервера MeowLights изменился. Подключитесь с новым приглашением из доверенного источника."},
+    "wrong_server": {"message": "По указанному адресу ответил другой сервер MeowLights."},
+    "cannot_connect": {"message": "Не удалось подключиться к серверу MeowLights."},
+    "forbidden": {"message": "Сервер MeowLights запретил этот запрос."},
+    "conflict": {"message": "Запрос не соответствует текущему устройству, сеансу или состоянию плеера либо превышает ограничение плеера."},
+    "invalid_command": {"message": "Сервер MeowLights отклонил запрос."},
+    "timeout": {"message": "Сервер MeowLights не ответил вовремя. Проверьте фактическое состояние, прежде чем повторять действие."},
+    "unavailable": {"message": "Сервер MeowLights или устройство временно недоступны."},
+    "unexpected_response": {"message": "Сервер MeowLights вернул неожиданный ответ."},
+    "device_unavailable": {"message": "Эта гирлянда сейчас недоступна через MeowLights."},
+    "invalid_mode": {"message": "Выберите поддерживаемый режим: effect, color или rt, если доступно шоу."},
+    "conflicting_modes": {"message": "Для цвета RGBW требуется режим постоянного цвета."},
+    "unknown_mode": {"message": "Текущий режим контроллера не известен MeowLights. Укажите режим явно."},
+    "power_on_mode_required": {"message": "Выберите режим при включении для этой гирлянды или явно укажите его в действии включения."},
+    "show_unavailable": {"message": "Шоу MeowLights не доступно для этой гирлянды."},
+    "not_playing": {"message": "Временные эффекты можно включить только в уже запущенном сеансе воспроизведения."},
+    "effects_busy": {"message": "MeowLights уже подготавливает или воспроизводит временные эффекты на этой гирлянде."},
+    "effect_unavailable": {"message": "Один или несколько эффектов не доступны в текущем шоу."}
+  }
+}

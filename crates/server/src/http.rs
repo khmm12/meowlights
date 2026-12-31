@@ -33,7 +33,19 @@ pub(super) fn router(service: Arc<Service>, metrics: bool) -> Router {
 impl Service {
     fn authorize(&self, action: &str, auth: &str) -> Result<(String, Role), Code> {
         let (id, role) = auth::authorize(&self.state, auth).map_err(|_| Code::UNAUTHORIZED)?;
+        // The lights grant is deliberately NOT a reader or operator. Future
+        // private actions must remain inaccessible unless explicitly added here.
+        if role == Role::Lights {
+            if !self.tls_listener {
+                return Err(Code::UNAUTHORIZED);
+            }
+            return match action {
+                "lights" | "light" | "play_effects" => Ok((id, role)),
+                _ => Err(Code::FORBIDDEN),
+            };
+        }
         match action {
+            "lights" | "light" => Err(Code::FORBIDDEN),
             "devices" if !role.controls() || self.management() != Management::Devices => {
                 Err(Code::FORBIDDEN)
             }
@@ -64,7 +76,7 @@ impl Service {
             return Err(Code::NOT_FOUND);
         }
         if action == "pair" {
-            return encode(auth::redeem(&self.state, auth).map_err(denied)?);
+            return encode(auth::redeem(&self.state, auth, self.tls_listener).map_err(denied)?);
         }
         let (grant, role) = self.authorize(action, auth)?;
         let library = &self.library;
@@ -124,9 +136,16 @@ impl Service {
             }
             "play_effects" => {
                 let request = parse(body)?;
-                let output = self.output(target).ok_or(Code::NOT_FOUND)?;
+                let output = self.output(target).ok_or(if role == Role::Lights {
+                    Code::FORBIDDEN
+                } else {
+                    Code::NOT_FOUND
+                })?;
+                let uid = (role == Role::Lights)
+                    .then(|| output.light_scope(&self.state, &grant))
+                    .transpose()?;
                 output
-                    .play_effects(request, grant, &self.state, &self.shutdown)
+                    .play_effects(request, grant, uid, &self.state, &self.shutdown)
                     .map_err(conflict)?
             }
             "stop" => {
@@ -198,12 +217,26 @@ async fn request(
     .await
     .map_err(|_| Code::REQUEST_TIMEOUT)?
     .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
-    let bytes = tokio::task::spawn_blocking(move || {
+    let bytes = if matches!(action.as_str(), "lights" | "light") {
         let _guard = permit;
-        s.dispatch(id.as_deref(), &action, &auth, &body)
-    })
-    .await
-    .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+        let svc = s.clone();
+        let (grant, _) = tokio::task::spawn_blocking(move || svc.authorize("lights", &auth))
+            .await
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+        let result = match (action.as_str(), id) {
+            ("lights", None) => s.lights(grant, parse(&body)?).await?,
+            ("light", Some(id)) => s.set_light(&id, grant, parse(&body)?).await?,
+            _ => return Err(Code::NOT_FOUND),
+        };
+        encode(result)?
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let _guard = permit;
+            s.dispatch(id.as_deref(), &action, &auth, &body)
+        })
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)??
+    };
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),

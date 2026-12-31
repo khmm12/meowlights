@@ -137,6 +137,11 @@ fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 impl super::Controller {
+    /// Read only the identity, without opening a session or claiming the device.
+    pub fn pinned_uid(bytes: &[u8], count: usize) -> Result<String> {
+        Ok(Target::parse(bytes, count)?.uid)
+    }
+
     /// Reject conflicting pins across the installation before any login, lock or write.
     pub fn validate_set<'a>(pins: impl IntoIterator<Item = (&'a [u8], usize)>) -> Result<()> {
         use std::collections::HashSet;

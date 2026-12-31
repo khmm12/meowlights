@@ -85,8 +85,9 @@ class WatchController(Controller):
 
 
 class WatchServer(HTTPServer):
-    def __init__(self, case, uid, capture):
-        super().__init__((LOOPBACK, 0), WatchController)
+    def __init__(self, case, uid, capture, host=LOOPBACK):
+        assert host in (LOOPBACK, "127.0.0.2")
+        super().__init__((host, 0), WatchController)
         self.case = case
         self.uid, self.layout = uid, capture
         self.contacts = 0
@@ -110,16 +111,16 @@ class WatchServer(HTTPServer):
 
 
 @contextmanager
-def controller(root, case, *, uid="fixture", capture=layout):
+def controller(root, case, *, uid="fixture", capture=layout, host=LOOPBACK):
     with (
-        WatchServer(case, uid, capture) as s,
+        WatchServer(case, uid, capture, host) as s,
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
     ):
-        udp.bind((LOOPBACK, 0))
+        udp.bind((host, 0))
         pin = put(
             root / "pin.json",
             dict(
-                ip=LOOPBACK,
+                ip=host,
                 uid=uid,
                 code="TEST",
                 fw="test",

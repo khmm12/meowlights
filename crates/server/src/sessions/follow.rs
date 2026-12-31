@@ -117,12 +117,14 @@ impl State {
 // consumed interval with the controller, never with the output name.
 pub(crate) struct FollowLease {
     pub controller: Controller,
+    pub(super) private_until: Option<Instant>,
     rt_latched: bool,
 }
 impl From<Controller> for FollowLease {
     fn from(controller: Controller) -> Self {
         Self {
             controller,
+            private_until: None,
             rt_latched: false,
         }
     }
@@ -147,6 +149,7 @@ impl Player {
             deck.approved.len() == 1 && deck.approved.contains_key(&revision),
             "expected one approved show"
         );
+        self.private_until = lease.private_until.take();
         let state = Arc::new(Mutex::new(State::default()));
         let worker = {
             let state = state.clone();
@@ -248,7 +251,9 @@ fn watch(
     while !state.lock().unwrap().closed {
         if state.lock().unwrap().draining {
             gate.interrupt(false);
-            thread::park_timeout(Duration::from_millis(500));
+            // Serve reads and explicit OFF (including read-back) but never
+            // sample another start edge while the old output is retiring.
+            connection.wait(Duration::from_millis(500));
             continue;
         }
         let mode = match connection.mode() {

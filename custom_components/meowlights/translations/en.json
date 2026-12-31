@@ -1,0 +1,98 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to MeowLights",
+        "description": "Paste a TLS invitation created with the lights role for the devices you want to control. Use a trusted channel to transfer the invitation.",
+        "data": {"invitation": "Invitation JSON"}
+      },
+      "reauth_confirm": {
+        "title": "Reconnect to MeowLights",
+        "description": "Paste a fresh lights invitation from the same MeowLights server.",
+        "data": {"invitation": "Invitation JSON"}
+      },
+      "reconfigure": {
+        "title": "Update the MeowLights connection",
+        "description": "Paste a fresh lights invitation from the same server to update the endpoint, certificate, or device permissions.",
+        "data": {"invitation": "Invitation JSON"}
+      }
+    },
+    "error": {
+      "invalid_invitation": "Enter the full invitation JSON with a valid TLS certificate.",
+      "invalid_auth": "The invitation or credential was rejected. Create a fresh lights invitation.",
+      "certificate_changed": "The server certificate does not match the invitation.",
+      "cannot_connect": "Could not connect to the MeowLights server.",
+      "forbidden": "The server denied access. Use an invitation with the lights role.",
+      "conflict": "The server rejected the invitation. Create a fresh lights invitation.",
+      "invalid_command": "The server rejected the pairing request.",
+      "timeout": "The MeowLights server did not respond in time.",
+      "unavailable": "The MeowLights server is temporarily unavailable.",
+      "unexpected_response": "Unexpected response from the MeowLights server. Check that it supports the light API."
+    },
+    "abort": {
+      "already_configured": "This MeowLights server is already configured.",
+      "already_in_progress": "Setup for this server is already in progress.",
+      "unique_id_mismatch": "The invitation belongs to a different MeowLights server.",
+      "reauth_successful": "MeowLights was reconnected.",
+      "reconfigure_successful": "The MeowLights connection was updated."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "player_state": {
+        "name": "Player state",
+        "state": {"idle": "Idle", "playing": "Playing", "starting": "Starting", "stopping": "Stopping", "failed": "Failed"},
+        "state_attributes": {
+          "mode": {"name": "Controller mode"},
+          "surface": {"name": "Surface"},
+          "can_show": {"name": "Show available"},
+          "session": {"name": "Playback session"},
+          "frames": {"name": "Frames sent"},
+          "effects_busy": {"name": "Temporary effects busy"},
+          "playable_effects": {"name": "Playable effects"},
+          "observed_at": {"name": "Last controller observation (Unix time)"}
+        }
+      }
+    },
+    "select": {
+      "power_on_mode": {
+        "name": "Power-on mode",
+        "state": {"effect": "Built-in effect", "color": "Static color", "rt": "MeowLights show"}
+      }
+    }
+  },
+  "services": {
+    "play_effects": {
+      "name": "Play temporary effects",
+      "description": "Play an ordered cue list over an already running show without changing its playlist. The response includes the seeds used.",
+      "fields": {
+        "effects": {
+          "name": "Effect cues",
+          "description": "1–16 cues, up to 120 seconds in total. Each cue has an exact effect name and a duration in seconds. Omit the seed to generate one."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "invalid_invitation": {"message": "The saved MeowLights credential is invalid. Enter a fresh invitation."},
+    "invalid_auth": {"message": "The MeowLights credential was rejected. Reconnect with a fresh lights invitation."},
+    "certificate_changed": {"message": "The MeowLights TLS certificate changed. Reconnect using a trusted fresh invitation."},
+    "wrong_server": {"message": "The endpoint returned a different MeowLights server identity."},
+    "cannot_connect": {"message": "Could not connect to the MeowLights server."},
+    "forbidden": {"message": "The MeowLights server denied this request."},
+    "conflict": {"message": "The target, session, or player state no longer permits this request, or the request exceeded a player limit."},
+    "invalid_command": {"message": "The MeowLights server rejected the request."},
+    "timeout": {"message": "The MeowLights request timed out. Check the observed state before repeating an action."},
+    "unavailable": {"message": "The MeowLights server or device is temporarily unavailable."},
+    "unexpected_response": {"message": "The MeowLights server returned an unexpected response."},
+    "device_unavailable": {"message": "This light is not currently reachable through MeowLights."},
+    "invalid_mode": {"message": "Choose a supported mode: effect, color, or rt when a show is available."},
+    "conflicting_modes": {"message": "An RGBW color requires static color mode."},
+    "unknown_mode": {"message": "MeowLights has not observed the current controller mode. Select a mode explicitly."},
+    "power_on_mode_required": {"message": "Choose a power-on mode for this light or specify a mode in the turn-on action."},
+    "show_unavailable": {"message": "The MeowLights show is not available on this light."},
+    "not_playing": {"message": "Temporary effects require an already running playback session."},
+    "effects_busy": {"message": "MeowLights is already preparing or playing temporary effects on this light."},
+    "effect_unavailable": {"message": "One or more requested effects are not available in the active show."}
+  }
+}

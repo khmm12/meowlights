@@ -201,6 +201,8 @@ struct Session {
 pub(crate) struct Player {
     bridge: Arc<Bridge>,
     manual: Option<Arc<Mutex<Controller>>>,
+    xled_attached: bool,
+    private_until: Option<Instant>,
     active: Option<Session>,
     following: Option<follow::Follower>,
     failed: bool,
@@ -214,8 +216,9 @@ impl Player {
         self.following.is_some() || self.manual.is_some()
     }
 
-    pub fn adopt(&mut self, controller: Controller) {
-        self.manual = Some(Arc::new(Mutex::new(controller)));
+    pub fn adopt(&mut self, owner: FollowLease) {
+        self.private_until = owner.private_until;
+        self.manual = Some(Arc::new(Mutex::new(owner.controller)));
     }
 
     fn reap_manual(&mut self) {
@@ -225,21 +228,60 @@ impl Player {
     }
 
     pub fn disable_bridge(&mut self) {
+        self.xled_attached = false;
+        self.release_unused();
+    }
+
+    fn release_unused(&mut self) {
         self.reap_manual();
-        if self.active.is_none() {
+        if self.active.is_some() {
+            return;
+        }
+        if self
+            .private_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.private_until = None;
+        }
+        if !self.xled_attached && self.private_until.is_none() {
             self.manual = None;
         }
     }
 
-    // Only manual outputs need an idle controller separate from a follower.
     pub fn enable_bridge(&mut self, deck: &Deck) -> Result<()> {
+        self.ensure_owner(deck)?;
+        self.xled_attached = true;
+        Ok(())
+    }
+
+    // A coordinator polling without an XLED endpoint shares the same controller.
+    // Release idle manual ownership after polling stops, never during a stream.
+    pub fn touch_light(&mut self, deck: &Deck) -> Result<()> {
+        // A retiring session still needs its existing control path for OFF.
+        // Never acquire a new controller or prolong a lease on its behalf.
+        if self.draining {
+            ensure!(
+                !self.closed && (self.holds_controller() || self.active.is_some()),
+                "output is retiring"
+            );
+            return Ok(());
+        }
+        self.ensure_owner(deck)?;
+        self.private_until = Some(Instant::now() + Duration::from_secs(60));
+        Ok(())
+    }
+
+    fn ensure_owner(&mut self, deck: &Deck) -> Result<()> {
         ensure!(!self.closed, "closed player");
         self.reap_manual();
         if !self.holds_controller() && self.active.is_none() {
-            self.adopt(Controller::acquire_count(
-                deck.device.as_deref().context("missing pin")?,
-                deck.target.leds(),
-            )?);
+            self.adopt(
+                Controller::acquire_count(
+                    deck.device.as_deref().context("missing pin")?,
+                    deck.target.leds(),
+                )?
+                .into(),
+            );
         }
         Ok(())
     }
@@ -255,7 +297,6 @@ impl Player {
         self.reap_manual();
         if self.active.is_none()
             && !self.closed
-            && !self.draining
             && let Some(owner) = &self.manual
         {
             let Ok(mut controller) = owner.clone().try_lock_owned() else {
@@ -317,6 +358,9 @@ impl Player {
     }
     pub fn monitor(&mut self, state: &std::path::Path, shutdown: bool) {
         self.closed |= shutdown;
+        if self.private_until.is_some() {
+            self.release_unused();
+        }
         if let Some(p) = self.current() {
             p.audition.monitor(state);
         }
@@ -332,6 +376,9 @@ impl Player {
         }
     }
     // Unlike shutdown, withdrawing an approval must not interrupt a session.
+    pub(crate) fn draining(&self) -> bool {
+        self.draining
+    }
     pub(crate) fn drain(&mut self, draining: bool) {
         self.draining = draining;
         if let Some(follower) = &self.following {
@@ -383,6 +430,10 @@ impl Player {
                     return Err(e);
                 }
             }
+        }
+        if let Some(held) = owner {
+            // Same-UID handoff must survive reconciliation without an XLED listener.
+            held.private_until = self.private_until.take();
         }
         Ok(true)
     }

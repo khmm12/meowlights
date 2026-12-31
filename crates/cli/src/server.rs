@@ -1,5 +1,5 @@
 use crate::{device::fixture_ports, paths};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::Subcommand;
 use meowlights_protocol::Role;
 use meowlights_server::{self as server, Settings};
@@ -42,8 +42,15 @@ pub enum Server {
     Invite {
         #[arg(long)]
         state: Option<PathBuf>,
-        #[arg(long, default_value = "reader", help = "reader, author or operator")]
+        #[arg(
+            long,
+            default_value = "reader",
+            help = "reader, author, operator or lights"
+        )]
         role: Role,
+        /// Exact Twinkly UID (not a target name); repeat for each light. Requires TLS and --role lights.
+        #[arg(long, value_name = "UID", required_if_eq("role", "lights"))]
+        uid: Vec<String>,
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -146,8 +153,18 @@ impl Server {
                 };
                 server::init(&state.map_or_else(init_path, Ok)?, listen, endpoint, tls)
             }
-            Self::Invite { state, role, out } => {
-                server::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
+            Self::Invite {
+                state,
+                role,
+                uid,
+                out,
+            } => {
+                if role == Role::Lights {
+                    server::invite_lights(&state.map_or_else(paths::state, Ok)?, uid, &out)
+                } else {
+                    ensure!(uid.is_empty(), "--uid requires --role lights");
+                    server::invite(&state.map_or_else(paths::state, Ok)?, role, &out)
+                }
             }
             Self::Revoke { state, id } => {
                 server::revoke(&state.map_or_else(paths::state, Ok)?, &id)
@@ -198,5 +215,56 @@ impl Server {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn invite(args: &[&str]) -> Result<Server> {
+        let cli = crate::Cli::try_parse_from(
+            ["meowlights", "server", "invite"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let crate::Action::Server { command } = cli.command else {
+            unreachable!("parsed server command");
+        };
+        Ok(command)
+    }
+
+    #[test]
+    fn lights_invite_cli_requires_uid_and_accepts_repeated_uids() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        let out = root.path().join("invite.json");
+        let files = [
+            "--state",
+            state.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        assert!(invite(&[files.as_slice(), &["--role", "lights"]].concat()).is_err());
+        let err = invite(&[files.as_slice(), &["--uid", "UID-a"]].concat())?
+            .run()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "--uid requires --role lights");
+        assert!(!out.exists());
+
+        server::init(&state, LOOPBACK, None, true)?;
+        let args = [
+            files.as_slice(),
+            &["--role", "lights", "--uid", "UID-a", "--uid", "UID-b"],
+        ]
+        .concat();
+        let result = invite(&args)?.run()?;
+        assert_eq!(result["role"], "lights");
+        let credential: meowlights_protocol::Credential =
+            serde_json::from_slice(&std::fs::read(out)?)?;
+        assert_eq!(result["id"], credential.id);
+        assert!(credential.endpoint.certificate.is_some());
+        Ok(())
     }
 }

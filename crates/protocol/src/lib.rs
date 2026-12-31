@@ -69,16 +69,18 @@ pub enum Management {
     Config,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Reader,
     Author,
     Operator,
+    /// Access to explicitly granted physical lights only.
+    Lights,
 }
 impl Role {
     pub fn writes(self) -> bool {
-        self != Self::Reader
+        matches!(self, Self::Author | Self::Operator)
     }
     pub fn controls(self) -> bool {
         self == Self::Operator
@@ -91,7 +93,8 @@ impl std::str::FromStr for Role {
             "reader" => Ok(Self::Reader),
             "author" => Ok(Self::Author),
             "operator" => Ok(Self::Operator),
-            _ => Err("expected reader, author or operator".into()),
+            "lights" => Ok(Self::Lights),
+            _ => Err("expected reader, author, operator or lights".into()),
         }
     }
 }
@@ -181,4 +184,23 @@ pub struct Transition {
     pub duration: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feather: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Role;
+
+    #[test]
+    fn role_capabilities_are_explicit() {
+        for (name, role, writes, controls) in [
+            ("reader", Role::Reader, false, false),
+            ("author", Role::Author, true, false),
+            ("operator", Role::Operator, true, true),
+            ("lights", Role::Lights, false, false),
+        ] {
+            assert!(name.parse::<Role>().ok() == Some(role));
+            assert_eq!(role.writes(), writes);
+            assert_eq!(role.controls(), controls);
+        }
+    }
 }

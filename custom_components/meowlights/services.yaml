@@ -1,0 +1,11 @@
+play_effects:
+  target:
+    entity:
+      integration: meowlights
+      domain: light
+  fields:
+    effects:
+      required: true
+      example: [{effect: wave, seconds: 12}, {effect: wave, seconds: 12, seed: 0}]
+      selector:
+        object:

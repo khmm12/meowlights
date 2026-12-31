@@ -1,6 +1,6 @@
 //! XLED listeners are independent of the private API. A route is bound to
 //! exactly one UID, including requests already reading a body during reload.
-mod dispatch;
+use meowlights_twinkly::bridge::Command;
 mod http;
 use crate::Output;
 use anyhow::{Context, Result};
@@ -49,6 +49,37 @@ impl Route {
         };
         *attached = if ready { next } else { Weak::new() };
         ready
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        command: Command,
+    ) -> Result<serde_json::Value, axum::http::StatusCode> {
+        const BUSY: axum::http::StatusCode = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        // A newly published target can briefly precede its XLED attachment.
+        // Resolve unsubmitted reads against this UID only, never replay a
+        // claimed command or redirect a write to a replacement output.
+        let read = matches!(command, Command::Read(_));
+        let initial = self.output.read().unwrap().upgrade();
+        let grace = std::time::Instant::now() + Duration::from_millis(1200);
+        let resolve = || {
+            if !self.current.load(Ordering::Acquire) {
+                return Err(BUSY);
+            }
+            if !read {
+                return initial.clone().map(Some).ok_or(BUSY);
+            }
+            let output = self.output.read().unwrap().upgrade();
+            if output.is_none() && std::time::Instant::now() >= grace {
+                return Err(BUSY);
+            }
+            Ok(output)
+        };
+        let route = self.clone();
+        crate::commands::controller_command(resolve, command, move || {
+            route.current.load(Ordering::Acquire)
+        })
+        .await
     }
 
     fn revoke(&self) {
@@ -209,5 +240,22 @@ async fn busy_player_preserves_only_an_already_attached_route() -> Result<()> {
     assert!(listeners.0[&addr].socket.is_none());
     listeners.reconcile(std::iter::empty());
     assert!(route.output.read().unwrap().upgrade().is_none());
+    drop(_busy);
+    // During a same-UID rename the old owner can already be retired while
+    // attach() has yet to publish its replacement. Only reads may wait.
+    let read = route.dispatch(Command::Read(meowlights_twinkly::bridge::Property::Mode));
+    tokio::pin!(read);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut read)
+            .await
+            .is_err()
+    );
+    assert!(route.dispatch(Command::Brightness(50)).await.is_err());
+    route.revoke();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), read)
+            .await?
+            .is_err()
+    );
     Ok(())
 }

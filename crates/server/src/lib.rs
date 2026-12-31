@@ -2,8 +2,10 @@
 //! this crate owns controller sessions, approvals and the HTTP(S) listener.
 mod auth;
 pub mod bonjour;
+mod commands;
 pub mod devices;
 mod http;
+mod lights;
 mod managed;
 mod metrics;
 mod rig;
@@ -14,7 +16,7 @@ mod tests;
 mod xled;
 
 use anyhow::{Context, Result};
-pub use auth::{endpoint, init, invite, revoke};
+pub use auth::{endpoint, init, invite, invite_lights, revoke};
 use meowlights_protocol::{Management, Role};
 use meowlights_studio::Workspace;
 use meowlights_twinkly::Controller;
@@ -50,6 +52,7 @@ pub struct Settings {
     pub fps: u32,
 }
 struct Service {
+    tls_listener: bool,
     library: Workspace,
     shutdown: Arc<AtomicBool>,
     fps: u32,
@@ -65,6 +68,7 @@ struct Output {
     sync: Option<String>,
     deck: Arc<Deck>,
     player: Mutex<Player>,
+    light_write: tokio::sync::Mutex<()>,
 }
 impl Output {
     fn status(&self, role: Role) -> Value {
@@ -109,6 +113,7 @@ impl Service {
             rig::load(&settings)?
         };
         Ok(Self {
+            tls_listener: false,
             shutdown,
             outputs: outputs.into_iter().map(Arc::new).collect(),
             managed,

@@ -35,8 +35,8 @@ jobs:
           cargo fmt --all --check
           rustfmt --edition 2024 --check effects/*.rs transitions/*.rs crates/cli/templates/*.rs
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          ruff format --check tests scripts
-          ruff check tests scripts
+          ruff format --check tests scripts custom_components home_assistant
+          ruff check tests scripts custom_components home_assistant
           python3 scripts/check_docs.py
           python3 scripts/check_architecture.py
       - name: Lint GitHub Actions
@@ -122,7 +122,7 @@ jobs:
           tar xzf "dist/$kit.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$kit"
           ./meowlights --json export effects/fireflies.lua -o fireflies
-          for suite in smoke show player follow rig library discovery agent connected rig_mcp discovery_mcp config config_mcp xled; do
+          for suite in smoke show player follow rig library discovery agent connected rig_mcp discovery_mcp config config_mcp xled lights; do
             python3 "$GITHUB_WORKSPACE/tests/$suite.py" "$PWD/meowlights"
           done
           # Never expose a wildcard test listener to the runner network.

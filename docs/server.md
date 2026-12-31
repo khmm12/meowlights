@@ -34,6 +34,7 @@ The revision library is available before the first device is registered. You can
 The top-level `status` field `management` distinguishes `static` (including rigs), `devices` and `config`. MCP uses this mode and the paired role to select tools. For older servers with named outputs and no YAML status, an operator session checks the saved device list without network discovery.
 
 - `reader` (default) adds `player_status`, `list_projects` and `pull_project`. Paired clients receive the target coordinates, not the controller profile. The runner renders locally. Reconnect MCP after server changes.
+- `lights` is a separate, UID-scoped role for Home Assistant, not an operator or reader.
 - `author` adds `push_project`. A push shares **all source assets** with every reader as an immutable revision. It does not execute, approve, install or start anything. Try: *Pull the listed revision, add a warm amber finale, show the MP4, then wait for permission to push.*
 - `operator` also gets `play_project`, `play_effects` and `stop_player`. In static mode the server approves trusted portable projects (`--allow FILE`) and local scores (`--allow-show FILE`) at startup; both flags are repeatable, up to 32 approvals total. Approval exposes metadata, not source. To approve a draft, pull it with `remote --profile PROFILE pull REV -o NEW_FILE`, review it offline and restart with the reviewed file. Automatic playback is off by default.
 
@@ -141,6 +142,8 @@ Leaving `rt` (including switching to `off`) ends the stream. MeowLights does not
 During an active stream, transient `led/mode` read failures (connection errors, timeouts, HTTP 408, 502, 503 or 504) open a 10-second retry window. UDP continues on the same clock. Checks back off from 100 ms to 1 s. A confirmed exit from `rt` stops the stream. If the window expires, the stream stops; only a fresh `rt` observation and a successful controller and map check can start a new session. This recovery does not apply to a failed startup or an explicit stop.
 
 Status shows `following: true` and `follow_rt: true` even while idle. Stopping the exact session does not disable following: MeowLights waits until it sees a non-`rt` mode and then `rt` again. The `follow_playlist` policy still waits for its own `off` → stable `playlist` edge.
+
+Use the [native Home Assistant component](home-assistant.md) with a dedicated `lights` invitation over HTTPS. The alternative below uses the built-in Twinkly integration.
 
 To keep Home Assistant polling from invalidating the playback token, connect the built-in Twinkly integration through the [XLED Bridge](xled-bridge.md). Use one HTTP port per device on a trusted network.
 

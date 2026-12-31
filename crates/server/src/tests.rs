@@ -116,6 +116,31 @@ fn rig_requires_explicit_distinct_metric_safe_names() {
 }
 
 #[test]
+fn plaintext_listener_denies_lights_even_if_disk_identity_has_tls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    auth::init(&state, "127.0.0.1:7491".parse()?, None, true)?;
+    let invite = tmp.path().join("invite");
+    auth::invite_lights(&state, vec!["fixture".into()], &invite)?;
+    let cred: meowlights_protocol::Credential = serde_json::from_slice(&fs::read(invite)?)?;
+    let bearer = |token: &str| format!("Bearer {}.{token}", cred.id);
+    let svc = Service::open(settings(&state), Arc::default(), None)?;
+    let pair = bearer(&cred.token);
+    assert!(matches!(
+        svc.dispatch(None, "pair", &pair, b"{}"),
+        Err(Code::UNAUTHORIZED)
+    ));
+    assert!(!state.join("grants").join(&cred.id).exists());
+    let grant = auth::redeem(&state, &pair, true)?;
+    let auth = bearer(grant["token"].as_str().unwrap());
+    assert!(matches!(
+        svc.dispatch(None, "lights", &auth, b"{}"),
+        Err(Code::UNAUTHORIZED)
+    ));
+    Ok(())
+}
+
+#[test]
 fn shutdown_rejects_play_even_when_monitor_skipped_busy_output() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
@@ -124,7 +149,7 @@ fn shutdown_rejects_play_even_when_monitor_skipped_busy_output() -> Result<()> {
     auth::invite(&state, Role::Operator, &invite)?;
     let cred: meowlights_protocol::Credential = serde_json::from_slice(&fs::read(invite)?)?;
     let bearer = |token: &str| format!("Bearer {}.{token}", cred.id);
-    let grant = auth::redeem(&state, &bearer(&cred.token))?;
+    let grant = auth::redeem(&state, &bearer(&cred.token), false)?;
     let auth = bearer(grant["token"].as_str().unwrap());
     fs::write(state.join("a.lua"), "return function() return 7,3,1,0 end")?;
     fs::write(

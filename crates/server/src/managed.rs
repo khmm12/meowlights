@@ -184,6 +184,10 @@ impl Managed {
             if old.output.sync.is_none() && !next.contains_key(id) {
                 let mut player = old.output.player.lock().unwrap();
                 player.drain(true);
+                // Do not retire between a mode change and its read-back.
+                let Ok(_writer) = old.output.light_write.try_lock() else {
+                    continue;
+                };
                 let mut held = None;
                 if matches!(player.retire_if_idle(&mut held), Ok(true)) {
                     if let (Some(uid), Some(lease)) = (old.config.uid(), held) {
@@ -296,7 +300,7 @@ impl Entry {
             }
         };
         if deck.follow.is_none() {
-            self.output.player.lock().unwrap().adopt(owner.controller);
+            self.output.player.lock().unwrap().adopt(owner);
             return Ok(());
         }
         let revision = deck.approved.keys().next().context("missing show")?;
@@ -340,6 +344,7 @@ impl Entry {
             sync,
             deck: Arc::new(deck),
             player: Mutex::new(Player::default()),
+            light_write: Default::default(),
         });
         Ok(Self {
             config: config.clone(),

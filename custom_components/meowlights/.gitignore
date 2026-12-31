@@ -1,0 +1,2 @@
+# The repository's generated manifests rule must not hide the HA integration manifest.
+!/manifest.json
